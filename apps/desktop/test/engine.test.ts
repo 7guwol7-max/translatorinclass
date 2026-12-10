@@ -82,6 +82,26 @@ describe('ModelPool', () => {
     expect(pool.pick(new Set(['b']))).toBe('c'); // 잰 적 없는 c(처음 짐작 3.3초)가 느린 a(12초)보다 먼저
   });
 
+  it('한도 시계가 1ms 앞서 읽혀도 막힌 게 없는 가장 빠른 모델을 고른다 (분당 한도가 찼을 때만 기다린다)', () => {
+    // 앱에서는 묶음과 한도가 시계를 따로 읽어, 그 사이 1ms 가 넘어가면 빠른 모델이 '아직 못 보냄'으로 보였다
+    const q = new QuotaTracker(memoryStore(), () => ({ daily: 100, perMinute: 2 }), () => Date.now() + 1);
+    const pool = new ModelPool(q, { load: () => null, save: () => undefined });
+    pool.setCandidates(['a', 'b', 'c'], 'fast');
+    pool.recordSuccess('a', 900, 1_100);
+    pool.recordSuccess('a', 900, 1_100);
+    expect(pool.isReady('a')).toBe(true);
+    expect(pool.pick()).toBe('a');
+    expect(pool.pick(new Set(['a']))).toBe('b');
+    expect(pool.info().map((m) => m.state)).toEqual(['ready', 'ready', 'ready']);
+    q.noteSent('a');
+    q.noteSent('a');
+    expect(pool.isReady('a')).toBe(false); // 분당 2번을 다 썼으면 기다린다
+    expect(pool.pick()).toBe('b');
+    expect(pool.info()[0].state).toBe('limited');
+    vi.advanceTimersByTime(60_000);
+    expect(pool.pick()).toBe('a');
+  });
+
   it('오류가 두 번 이어지면 30초 쉬고, 쉼이 끝나도 오류가 잦아들 때까지 뒤로 미루며, 없어진 모델은 빼고, 저장된 속도를 이어 쓴다', () => {
     const pool = new ModelPool(quota(), { load: () => ({ b: { ttftMs: 900, totalMs: 1_000, samples: 5, updatedAt: Date.now() } }), save: () => undefined });
     pool.setCandidates(['a', 'b'], 'fast');

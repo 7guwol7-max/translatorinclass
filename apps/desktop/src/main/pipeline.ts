@@ -409,6 +409,8 @@ export class Pipeline {
       lastPartial = raw;
       // 군말·소리 표시뿐이거나 영상 끝인사로 이어질 수 있는 글은 확정될 때까지 보여주지 않는다
       if (holdPartial(raw.transcript, batch.speechSec)) return;
+      // 한국어라고 했는데 한글이 거의 없는 글(멀리서 들린 짧은 소리를 'аде…'처럼 받아씀)은 다 받아 확인할 때까지 보여주지 않는다
+      if (scriptMismatch(raw.lang, raw.transcript, 1)) return;
       // 멀리서 들린 소리일 수 있는데 모델도 또렷한 말이 아니라고 하면 보여주지 않는다
       if (batch.doubtful && raw.clear === false) return;
       const p = cleanResult(raw);

@@ -513,6 +513,35 @@ describe('Pipeline 잡음 거르기', () => {
     ]);
   });
 
+  it('한국어라는데 한글이 거의 없는 받는 중 자막은 보여주지 않는다 (실제 점검: 멀리서 들린 0.4초 소리가 "аде…" 로 잠깐 보였다)', async () => {
+    const { pipeline, captions } = setup({}, async (_m, _w, _p, onPartial) => {
+      onPartial?.({ lang: 'ko', transcript: 'аде', translations: {} });
+      vi.setSystemTime(Date.now() + 200);
+      onPartial?.({ lang: 'ko', transcript: 'адей будет', translations: {} });
+      vi.setSystemTime(Date.now() + 200);
+      return { lang: 'ko', transcript: 'адей будет зависетсри ад где вудет статср', translations: { vi: 'x' } };
+    });
+    pipeline.enqueue('auto', second(1.2), undefined, { speechSec: 0.4 });
+    await vi.runAllTimersAsync();
+    expect(captions.filter((c) => !c.removed && c.transcript)).toEqual([]);
+  });
+
+  it('영어 낱말로 시작한 교사 말은 한글이 나오면 받는 중에도 보여준다', async () => {
+    const { pipeline, captions } = setup({}, async (_m, _w, _p, onPartial) => {
+      onPartial?.({ lang: 'ko', transcript: 'OK', translations: {} });
+      vi.setSystemTime(Date.now() + 200);
+      onPartial?.({ lang: 'ko', transcript: 'OK, 여러분', translations: {} });
+      vi.setSystemTime(Date.now() + 200);
+      return { lang: 'ko', transcript: 'OK, 여러분 책을 펴세요', translations: { vi: 'OK, các em mở sách ra' } };
+    });
+    pipeline.enqueue('teacher', second(2));
+    await vi.runAllTimersAsync();
+    expect(captions.map((c) => [c.final, c.transcript])).toEqual([
+      [false, 'OK, 여러분'],
+      [true, 'OK, 여러분 책을 펴세요'],
+    ]);
+  });
+
   it('받는 중에 보여준 자막이 끝에 지어낸 글로 판단되면 지운다', async () => {
     const { pipeline, captions } = setup({}, async (_m, _w, _p, onPartial) => {
       onPartial?.({ lang: 'ko', transcript: '오늘', translations: {} });

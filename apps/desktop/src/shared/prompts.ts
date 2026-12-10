@@ -222,9 +222,9 @@ export function speakerFor(channel: Channel, lang: string): Speaker {
  * 한국어라고 했는데 한글이 거의 없으면 학생 말, 외국어라고 했는데 거의 한글이면 교사 말로 본다.
  * 맞으면 null, 고쳐야 하면 다시 물어볼 채널.
  */
-export function scriptMismatch(lang: string, transcript: string): 'teacher' | 'student' | null {
+export function scriptMismatch(lang: string, transcript: string, minLetters = 4): 'teacher' | 'student' | null {
   const letters = [...transcript].filter((ch) => /\p{L}/u.test(ch));
-  if (letters.length < 4) return null;
+  if (letters.length < minLetters) return null;
   const hangul = letters.filter((ch) => /\p{Script=Hangul}/u.test(ch)).length / letters.length;
   if (lang === 'ko' && hangul < 0.2) return 'student';
   if (lang && lang !== 'ko' && hangul > 0.6) return 'teacher';
