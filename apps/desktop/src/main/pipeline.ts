@@ -329,8 +329,12 @@ export class Pipeline {
     const context = this.context.slice(-CONTEXT_SENTENCES).map((c) => c.line);
 
     // 앞 교사 문장이 중간에서 끊겼으면 이번 요청이 이어받아 문장 전체를 번역한다 (동시 요청이 겹쳐 받지 않게 바로 비운다)
-    const open = batch.channel !== 'student' && this.open && this.now() - this.open.endedAt < CONTINUE_WITHIN_MS ? this.open : null;
-    this.open = null;
+    // 확실하지 않은 구간(교사 목소리보다 작게 들림)은 끊긴 교사 문장을 이어받지 않는다: 학생 말이면 교사 문장 끝에 붙어 번역까지 바뀐다
+    // (실제 점검: '…천문지질학팀 및' 뒤에 학생들의 '모둠별로'가 붙어 번역이 '모둠별로 하세요'로 바뀜). 다음 교사 구간이 이어받게 그대로 둔다
+    const canJoin = batch.channel !== 'student' && !batch.doubtful;
+    const open = canJoin && this.open && this.now() - this.open.endedAt < CONTINUE_WITHIN_MS ? this.open : null;
+    if (canJoin) this.open = null;
+    const pendingOpen = () => this.open !== null && this.now() - this.open.endedAt < CONTINUE_WITHIN_MS;
 
     const prompt = buildSegmentPrompt({
       channel: batch.channel,
@@ -487,7 +491,8 @@ export class Pipeline {
     this.remember(id, fullTranscript, contextLine(fullTranscript, translations, s.overlayLanguages.length ? s.overlayLanguages : s.studentLanguages));
     // 교사 문장이 아직 안 끝났으면 다음 구간이 이어받는다 (너무 길어지면 끊는다)
     const parts = (joined?.parts ?? 0) + 1;
-    if (speaker === 'teacher' && result.complete === false && parts < MAX_JOINED_PARTS) {
+    // 확실하지 않은 구간은 기다리는 교사 문장 자리를 빼앗지 않는다 (새 마이크의 첫 구간처럼 기다리는 문장이 없으면 다음 구간이 이어받게 남긴다)
+    if (speaker === 'teacher' && result.complete === false && parts < MAX_JOINED_PARTS && (canJoin || !pendingOpen())) {
       this.open = { id, seq: joined ? joined.seq : seq, ts: joined ? joined.ts : ownTs, transcript: fullTranscript, translations, parts, endedAt: this.now(), latencyMs };
     }
   }

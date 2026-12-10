@@ -349,6 +349,52 @@ describe('Pipeline', () => {
     expect(prompts[2]).toContain('오늘은 식물이 햇빛으로 양분을 만들어요. | vi: Hôm nay cây tạo'); // 문맥엔 합친 문장과 번역
   });
 
+  it('작게 들린(확실하지 않은) 구간은 끊긴 교사 문장을 이어받지 않고, 그 뒤 교사 구간이 이어받는다', async () => {
+    const prompts: string[] = [];
+    const replies: SegmentResult[] = [
+      { lang: 'ko', transcript: '미국 지질조사국 천문지질학팀 및', translations: { vi: 'Nhóm địa chất thiên văn và' }, complete: false },
+      { lang: 'ko', transcript: '모둠별로', translations: { vi: 'Theo nhóm' }, complete: false, clear: true },
+      { lang: 'ko', transcript: '로웰 천문대가 함께 만들었어요.', translations: { vi: 'Nhóm địa chất thiên văn và đài thiên văn Lowell cùng làm.' }, complete: true },
+    ];
+    const { pipeline, captions } = setup({}, async (_m, _w, prompt) => {
+      prompts.push(prompt);
+      return replies[prompts.length - 1];
+    });
+    pipeline.enqueue('auto', second(2), undefined, { speechSec: 2, doubtful: false });
+    await vi.runAllTimersAsync();
+    pipeline.enqueue('auto', second(1), undefined, { speechSec: 1, doubtful: true }); // 학생들 말이 작게 들림
+    await vi.runAllTimersAsync();
+    pipeline.enqueue('auto', second(2), undefined, { speechSec: 2, doubtful: false });
+    await vi.runAllTimersAsync();
+    const finals = captions.filter((c) => c.final && !c.removed);
+    expect(prompts[1]).not.toContain('«'); // 작게 들린 구간은 이어받지 않는다
+    expect(finals[1].id).not.toBe(finals[0].id);
+    expect(prompts[2]).toContain('«미국 지질조사국 천문지질학팀 및»'); // 교사 구간이 이어받는다
+    const teacher = finals.filter((c) => c.id === finals[0].id).at(-1)!;
+    expect(teacher.transcript).toBe('미국 지질조사국 천문지질학팀 및 로웰 천문대가 함께 만들었어요.');
+    expect(teacher.translations.vi).toBe('Nhóm địa chất thiên văn và đài thiên văn Lowell cùng làm.');
+  });
+
+  it('기다리는 교사 문장이 없으면 확실하지 않은 구간(새 마이크의 첫 구간 등)의 끊긴 문장도 다음 교사 구간이 이어받는다', async () => {
+    const prompts: string[] = [];
+    const replies: SegmentResult[] = [
+      { lang: 'ko', transcript: '오늘은 식물의', translations: { vi: 'Hôm nay thực vật' }, complete: false, clear: true },
+      { lang: 'ko', transcript: '광합성에 대해서 배워 볼 거예요.', translations: { vi: 'Hôm nay chúng ta học về quang hợp của thực vật.' }, complete: true },
+    ];
+    const { pipeline, captions } = setup({}, async (_m, _w, prompt) => {
+      prompts.push(prompt);
+      return replies[prompts.length - 1];
+    });
+    pipeline.enqueue('auto', second(3), undefined, { speechSec: 3, doubtful: true });
+    await vi.runAllTimersAsync();
+    pipeline.enqueue('auto', second(2), undefined, { speechSec: 2, doubtful: false });
+    await vi.runAllTimersAsync();
+    const finals = captions.filter((c) => c.final);
+    expect(prompts[1]).toContain('«오늘은 식물의»');
+    expect(finals[1].id).toBe(finals[0].id);
+    expect(finals[1].transcript).toBe('오늘은 식물의 광합성에 대해서 배워 볼 거예요.');
+  });
+
   it('학생이 끼어들거나 오래 쉬면 이어받지 않는다', async () => {
     const prompts: string[] = [];
     const replies: SegmentResult[] = [
