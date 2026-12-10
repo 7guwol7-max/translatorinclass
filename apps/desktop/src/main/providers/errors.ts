@@ -20,6 +20,9 @@ export interface QuotaHint {
 }
 
 export class ProviderError extends Error {
+  /** 이 오류를 낸 모델 (한 구간을 여러 모델로 보내므로, 한도·없는 모델 오류를 처음 보낸 모델 탓으로 돌리지 않게 남긴다) */
+  model?: string;
+
   constructor(
     readonly kind: ProviderErrorKind,
     message: string,

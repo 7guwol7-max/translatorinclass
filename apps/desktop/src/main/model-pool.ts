@@ -40,14 +40,15 @@ const HEDGE_MIN_MS = 2_500;
 const HEDGE_MAX_MS = 5_000;
 const GONE_RECHECK_MS = 7 * 86_400_000;
 /**
- * 서버 오류(503)·무응답·고장 난 답이 이어진 모델은 이어진 수(최대 3번)마다 이만큼 느린 것으로 친다. 5분마다 절반으로 줄어 다시 써 본다.
+ * 서버 오류(503)·무응답·고장 난 답이 이어진 모델은 이어진 수(1·2·3번)만큼 느린 것으로 친다. 5분마다 절반으로 줄어 다시 써 본다.
+ * 한 번은 잠깐만 미룬다 (평소 잘 답하는 모델도 첫 요청에서 503이 날 수 있어, 오래 미루면 가장 빠른 모델을 한참 안 쓴다).
  * 30초 쉼만으로는, 실제 점검에서 빠른 모델의 무료 한도가 다 찬 뒤 과부하로 503·10초 무응답만 내는 모델을 쉼이 끝날 때마다
  * 다시 골라(잰 값이 없으면 처음 짐작 2.5~4.5초로 빠르다고 봄), 느려도 답하던 모델(4~6초)을 두고 자막이 7~17초 늦었다.
  * 이번 실행에서 답한 모델은 평소에도 가끔 나는 503 한 번으로는 미루지 않는다 (두 번 이어지면 미룸).
  * 연결 오류는 모델 탓이 아니라 넣지 않는다. 답하면 바로 지운다.
  */
-const FAIL_PENALTY_MS = 5_000;
-const FAIL_PENALTY_MAX_STREAK = 3;
+const FAIL_PENALTY_STEPS_MS = [0, 2_000, 6_000, 15_000];
+const FAIL_PENALTY_MAX_STREAK = FAIL_PENALTY_STEPS_MS.length - 1;
 const FAIL_PENALTY_HALF_LIFE_MS = 5 * 60_000;
 
 export class ModelPool {
@@ -106,8 +107,8 @@ export class ModelPool {
   private failPenaltyMs(model: string): number {
     const s = this.streaks.get(model);
     if (!s) return 0;
-    const n = this.answered.has(model) ? s.n - 1 : s.n;
-    return n > 0 ? FAIL_PENALTY_MS * n * 0.5 ** (Math.max(0, this.now() - s.at) / FAIL_PENALTY_HALF_LIFE_MS) : 0;
+    const n = Math.min(FAIL_PENALTY_MAX_STREAK, this.answered.has(model) ? s.n - 1 : s.n);
+    return n > 0 ? FAIL_PENALTY_STEPS_MS[n] * 0.5 ** (Math.max(0, this.now() - s.at) / FAIL_PENALTY_HALF_LIFE_MS) : 0;
   }
 
   /** 이 모델로 보내면 다 받기까지 걸릴 것으로 보는 시간 */
@@ -199,6 +200,8 @@ export class ModelPool {
 
   recordSuccess(model: string, ttftMs: number, totalMs: number): void {
     this.failures.set(model, 0);
+    // 방금 답한 모델은 쉬게 하지 않는다 (동시에 보낸 다른 요청이 실패해 쉬게 됐어도, 답하는 모델을 30초나 못 쓰면 그동안 오류만 내는 모델로 보내게 된다)
+    this.cooldownUntil.delete(model);
     this.streaks.delete(model);
     this.answered.add(model);
     this.update(model, ttftMs, totalMs);

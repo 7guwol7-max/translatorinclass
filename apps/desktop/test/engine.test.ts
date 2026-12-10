@@ -122,12 +122,14 @@ describe('ModelPool', () => {
     pool.recordSuccess('c', 4_000, 5_500);
     pool.recordSuccess('c', 4_000, 5_500);
     expect(pool.pick()).toBe('a'); // 잰 적 없는 a 는 처음 짐작(2.5초)으로 빠르다고 본다
-    pool.recordFailure('a');
+    pool.recordFailure('a'); // 한 번은 조금만 미룬다
+    expect(pool.pick()).toBe('b');
+    pool.recordFailure('b');
+    expect(pool.pick()).toBe('a');
+    pool.recordFailure('a'); // 이어지면 오래 미룬다 (+ 30초 쉼)
     expect(pool.pick()).toBe('b');
     pool.recordFailure('b');
     expect(pool.pick()).toBe('c');
-    pool.recordFailure('a');
-    pool.recordFailure('b');
     vi.advanceTimersByTime(31_000); // 30초 쉼이 끝나도
     expect(pool.pick()).toBe('c');
     vi.advanceTimersByTime(30 * 60_000);
@@ -151,6 +153,16 @@ describe('ModelPool', () => {
     pool.recordSuccess('a', 1_000, 1_500);
     expect(pool.expectedMs('a')).toBe(1_500);
     expect(pool.pick()).toBe('a');
+  });
+
+  it('쉬는 중인 모델이라도 (동시에 보낸 요청으로) 답하면 바로 다시 쓴다', () => {
+    const pool = new ModelPool(quota(), { load: () => null, save: () => undefined });
+    pool.setCandidates(['a', 'b'], 'fast');
+    pool.recordFailure('a');
+    pool.recordFailure('a');
+    expect(pool.isReady('a')).toBe(false);
+    pool.recordSuccess('a', 1_000, 1_500);
+    expect(pool.isReady('a')).toBe(true);
   });
 
   it('다른 모델이 먼저 답해 끊긴 요청은 지금 보는 시간보다 빠르게 기록하지 않는다', () => {
@@ -267,6 +279,42 @@ describe('Pipeline + 모델 묶음', () => {
     await vi.advanceTimersByTimeAsync(5_000);
     expect(calls.map((c) => c.model)).toEqual(['a', 'b', 'b']);
     expect(captions.filter((c) => c.final)).toHaveLength(2);
+  });
+
+  it('다른 모델로 넘겨 받다 모두 실패한 구간은, 마지막에 실패한 모델을 피해 잘 답하던 모델로 다시 보낸다', async () => {
+    let n = 0;
+    const down: Behavior = () => after(300, () => { throw new ProviderError('server', '503'); });
+    const { pipeline, calls, captions, statuses } = setup(['a', 'b', 'c'], {
+      a: () => (n++ === 1 ? down({ model: 'a' }) : after(2_000, () => ok(`a 의 답 ${n}`))),
+      b: down,
+      c: down,
+    });
+    pipeline.enqueue('teacher', second(3));
+    await vi.advanceTimersByTimeAsync(3_000);
+    pipeline.enqueue('teacher', second(3));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(calls.map((c) => c.model)).toEqual(['a', 'a', 'b', 'c', 'a']);
+    expect(captions.at(-1)).toMatchObject({ final: true });
+    expect(captions.at(-1)?.transcript).toContain('a 의 답 3');
+    expect(statuses.some((s) => s.text.includes('건너뜁니다'))).toBe(false);
+  });
+
+  it('다른 모델로 넘겨 받다 난 없는 모델(404)·일일 한도(429) 오류는 처음 보낸 모델이 아니라 그 모델 탓으로 본다', async () => {
+    const down: Behavior = () => after(300, () => { throw new ProviderError('server', '503'); });
+    const gone = setup(['a', 'b', 'c'], { a: down, b: () => Promise.reject(new ProviderError('model_not_found', '404')), c: () => after(500, () => ok('c 가 받음')) });
+    gone.pipeline.enqueue('teacher', second(3));
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(gone.calls.map((c) => c.model)).toEqual(['a', 'b', 'c']);
+    expect(gone.pool.list()).toEqual(['a', 'c']);
+    expect(gone.captions.at(-1)).toMatchObject({ transcript: 'c 가 받음', final: true });
+
+    const spent = setup(['a', 'b', 'c'], { a: down, b: () => Promise.reject(new ProviderError('daily_quota', '429', undefined, { scope: 'daily', limit: 20 })), c: () => after(500, () => ok('c 가 받음')) });
+    spent.pipeline.enqueue('teacher', second(3));
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(spent.quota.isExhausted('b')).toBe(true);
+    expect(spent.quota.isExhausted('a')).toBe(false);
+    expect(spent.statuses.some((m) => m.text.includes('b 의 오늘 무료 한도를 다 써서'))).toBe(true);
+    expect(spent.captions.at(-1)).toMatchObject({ transcript: 'c 가 받음', final: true });
   });
 
   it('분당 한도(429)에 걸린 모델은 쉬게 하고 다른 모델로 바로 보내며, 알려준 한도 값을 배운다', async () => {
