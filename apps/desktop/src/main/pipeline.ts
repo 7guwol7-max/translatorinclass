@@ -9,6 +9,7 @@
 import type { Caption, Channel, QuotaPressure, QuotaStatus, Settings, StatusMessage } from '../shared/types';
 import { buildSegmentPrompt, contextLine, scriptMismatch, speakerFor, translationTargets, type SegmentResult } from '../shared/prompts';
 import { holdPartial, isGlitch, noiseReason, stripSoundTags } from '../shared/filters';
+import type { GarbleCheck } from '../shared/garble';
 import { concatWithGap, durationSec, encodeWav } from '../shared/wav';
 import { ProviderError } from './providers/errors';
 import { nextPacificMidnight, type QuotaTracker } from './quota';
@@ -93,6 +94,8 @@ export interface PipelineDeps {
   onFatal(message: string): void;
   /** 연결(TLS)을 미리 열어 둔다 (무료 요청 수에 잡히지 않는 가벼운 요청) */
   warmUp?(model: string): void;
+  /** 모델 고장으로 나온 글(없는 러시아어 낱말·거의 안 쓰는 한글 음절)을 알아본다 */
+  garble?: Pick<GarbleCheck, 'check' | 'accept'>;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -430,7 +433,8 @@ export class Pipeline {
     const audioSec = durationSec(batch.pcm);
     let result: SegmentResult;
     try {
-      result = cleanResult(await this.race(model, wav, audioSec, prompt, onPartial));
+      // 다시 보낸 구간(앞 요청이 실패함)은 없는 낱말이 있어도 그대로 쓴다: 한 문장에 요청을 2번 넘게 쓰지 않는다
+      result = cleanResult(await this.race(model, wav, audioSec, prompt, onPartial, !batch.retried));
     } catch (error) {
       // 받는 중 보여준 자막을 남기지 않는다 (실제 점검: 응답이 끊겨 다시 보냈더니 처음 보여준 '미국 지질조사국'이 번역 없이 화면에 남음).
       // 이어받던 앞 문장은 원래대로 되돌려 다시 이어받게 하고, 다시 보내면 같은 자리(말한 순서)에 쓴다
@@ -520,9 +524,13 @@ export class Pipeline {
    * 먼저 받아쓰기를 보내기 시작한 쪽의 중간 결과만 화면에 내보내고, 먼저 끝난 쪽 답을 쓰며, 나머지는 끊는다.
    * 받는 중에 모델이 고장 난 것(같은 번역을 또 쓰기 시작함, 한두 글자만 되풀이)이 보이거나 첫 글자 뒤 답이 제때 끝나지 않으면
    * 그 요청은 버리고(화면에 보이지 않게) 다른 모델로 넘긴다.
+   * checkGarble: 처음 보낸 요청의 답에 없는 낱말('адвайте', '입읐영녹체')이 보이면 그 답도 버리고 다른 모델로 다시 받는다.
+   * 다른 모델의 답은 그대로 쓰고, 그 답에도 같은 낱말이 있으면 진짜 낱말(사전에 없는 이름·음역)로 기억한다.
    */
-  private race(primary: string, wav: Uint8Array, audioSec: number, prompt: string, onPartial: (p: SegmentResult) => void): Promise<SegmentResult> {
+  private race(primary: string, wav: Uint8Array, audioSec: number, prompt: string, onPartial: (p: SegmentResult) => void, checkGarble = false): Promise<SegmentResult> {
     const { pool, quota } = this.deps;
+    const garble = checkGarble ? this.deps.garble : undefined;
+    let garbleGaveUp = false;
     const s = this.deps.getSettings();
     const answerMs = ANSWER_BASE_MS + ANSWER_PER_SEC_MS * audioSec * Math.max(1, s.studentLanguages.length);
     interface Attempt {
@@ -542,6 +550,8 @@ export class Pipeline {
 
     return new Promise<SegmentResult>((resolve, reject) => {
       const tried = () => new Set(attempts.map((a) => a.model));
+      /** 처음 보낸 요청의 답만 본다 (다시 받은 답까지 버리면 한 문장에 요청을 계속 쓴다) */
+      const garbled = (a: Attempt, p: SegmentResult, partial: boolean) => garble !== undefined && a === attempts[0] && garble.check(p, partial).length > 0;
       const finish = (fn: () => void) => {
         settled = true;
         if (hedgeTimer !== null) this.clearTimer(hedgeTimer);
@@ -597,6 +607,11 @@ export class Pipeline {
               giveUp(a, 'Gemini 가 엉뚱한 글을 만들어 다른 모델로 다시 받습니다');
               return;
             }
+            if (garbled(a, p, true)) {
+              garbleGaveUp = true;
+              giveUp(a, 'Gemini 가 없는 낱말을 만들어 다른 모델로 다시 받습니다');
+              return;
+            }
             if (!a.firstAt) {
               a.firstAt = this.now();
               // 첫 글자가 왔으면 이제 답이 제때 끝나는지 본다 (멈추거나 같은 번역을 되풀이하면 끝나지 않는다)
@@ -616,12 +631,21 @@ export class Pipeline {
           .then(
             (r) => {
               if (a.timedOut) return;
+              // 받는 중에는 덜 온 마지막 낱말을 보지 않았으므로 다 받은 답을 한 번 더 본다
+              if (garbled(a, r, false)) {
+                garbleGaveUp = true;
+                giveUp(a, 'Gemini 가 없는 낱말을 만들어 다른 모델로 다시 받습니다');
+                return;
+              }
               a.done = true;
               if (a.timer !== null) this.clearTimer(a.timer);
               quota.count(model);
               const total = this.now() - a.startedAt;
               pool.recordSuccess(model, a.firstAt ? a.firstAt - a.startedAt : total, total);
-              if (!settled) finish(() => resolve(r));
+              if (!settled) {
+                if (garbleGaveUp && a !== attempts[0]) garble?.accept(r);
+                finish(() => resolve(r));
+              }
             },
             (error: unknown) => {
               if (a.timedOut) return;

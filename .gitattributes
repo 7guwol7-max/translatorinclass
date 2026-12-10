@@ -1,0 +1,5 @@
+# 바이너리 파일: Windows 빌드에서 줄 끝(CRLF)을 바꾸지 않는다
+*.bloom binary
+*.bin binary
+*.pdf binary
+*.png binary
