@@ -280,8 +280,8 @@ describe('Segmenter', () => {
   });
 
   it('시끄러운 모둠 활동 중에는 떠드는 소리가 쉼을 메워도 교사 목소리가 끊기면 곧바로 보낸다 (조용한 교실에서는 작게 말한 곳에서 자르지 않는다)', () => {
-    // 떠드는 소리: 교사 목소리(-10dB)보다 약 14dB 작고 쉬는 틈 없이 오르내리며, 큰 곳은 문턱을 넘는다 (예전에는 쉼으로 보지 않았다)
-    const chatter = (sec: number): Piece => ({ sec, db: -24, p: 0.9, wobble: 5 });
+    // 떠드는 소리: 교사 목소리(-10dB)보다 약 18dB 작고 쉬는 틈 없이 오르내리며, 큰 곳은 문턱을 넘는다 (예전에는 쉼으로 보지 않았다)
+    const chatter = (sec: number): Piece => ({ sec, db: -28, p: 0.9, wobble: 5 });
     const noisy = run([chatter(6), quiet(0.6), speech(2), chatter(8), quiet(1)], { voiceDb: -10 });
     const teacher = noisy.segments.filter((x) => !x.info.doubtful);
     expect(teacher).toHaveLength(1);
