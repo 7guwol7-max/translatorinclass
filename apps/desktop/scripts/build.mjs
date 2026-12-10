@@ -37,8 +37,11 @@ for (const [from, to] of [
   // 말소리 판별 모델 (Silero VAD 가중치, MIT) — 컨트롤 화면이 fetch 로 불러온다
   ['src/renderer/audio/silero-vad-16k.bin', 'dist/renderer/control/silero-vad-16k.bin'],
   ['src/renderer/audio/LICENSE-silero-vad.txt', 'dist/renderer/control/LICENSE-silero-vad.txt'],
+  // 러시아어 낱말 표 (맞춤법 사전 ru_RU 에서 만든 블룸 필터, BSD) — 모델이 만든 없는 낱말을 알아본다
+  ['src/main/lexicon/ru-words.bloom', 'dist/lexicon/ru-words.bloom'],
+  ['src/main/lexicon/LICENSE-ru-dictionary.txt', 'dist/lexicon/LICENSE-ru-dictionary.txt'],
 ]) {
-  await cp(from, to);
+  await cp(from, to, { recursive: true });
 }
 
 if (watch) console.log('--watch 는 지원하지 않습니다. 코드를 바꾼 뒤 다시 빌드하세요.');

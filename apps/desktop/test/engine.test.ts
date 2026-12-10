@@ -7,6 +7,8 @@ import { rankGeminiCandidates } from '../src/shared/models';
 import { migrateSettings } from '../src/main/settings';
 import { DEFAULT_SETTINGS, type Caption, type Settings, type StatusMessage } from '../src/shared/types';
 import type { SegmentResult } from '../src/shared/prompts';
+import { readFileSync } from 'node:fs';
+import { GarbleCheck, WordFilter } from '../src/shared/garble';
 
 const second = (n: number) => new Float32Array(16000 * n);
 
@@ -33,7 +35,7 @@ const after = (ms: number, fn: () => SegmentResult | Promise<SegmentResult>, sig
     });
   });
 
-function setup(models: string[], behaviors: Record<string, Behavior>, overrides: Partial<Settings> = {}) {
+function setup(models: string[], behaviors: Record<string, Behavior>, overrides: Partial<Settings> = {}, extra: Partial<PipelineDeps> = {}) {
   const settings: Settings = { ...DEFAULT_SETTINGS, requestsPerMinute: 60, dailyRequestLimit: 100, hedgeRequests: true, ...overrides };
   const store = memoryStore();
   const quota = new QuotaTracker(store, () => ({ daily: settings.dailyRequestLimit, perMinute: settings.requestsPerMinute }));
@@ -58,6 +60,7 @@ function setup(models: string[], behaviors: Record<string, Behavior>, overrides:
     onStatus: (m) => statuses.push(m),
     onQuota: () => undefined,
     onFatal: (m) => fatal.push(m),
+    ...extra,
   });
   return { pipeline, quota, pool, calls, captions, statuses, fatal, store, settings };
 }
@@ -449,6 +452,84 @@ describe('Pipeline + 모델 묶음', () => {
     expect(captions.some((c) => c.transcript.includes('〃') || (c.translations.ru ?? '').includes('исадуждейи'))).toBe(false);
     const finals = captions.filter((c) => c.final);
     expect(finals.at(-1)).toMatchObject({ id: finals[0].id, transcript: '잎의 엽록체에서 물로 포도당을 만들어요.', translations: { ru: 'В хлоропластах листьев из воды образуется глюкоза.' } });
+  });
+
+  describe('없는 낱말 (모델 고장)', () => {
+    const russian = new WordFilter(new Uint8Array(readFileSync(new URL('../src/main/lexicon/ru-words.bloom', import.meta.url))));
+    const ruText = (transcript: string, ru: string): SegmentResult => ({ lang: 'ko', transcript, translations: { ru }, complete: true });
+    const T2 = '교과서 32쪽을 펴고 그림을 같이 봅시다.';
+    const GOOD = 'Откройте учебник на странице 32 и давайте посмотрим на картинку вместе.';
+
+    it('처음 받은 답에 없는 러시아어 낱말이 보이면 보여주지 않고 다른 모델로 다시 받는다 (실제 점검: "Все адвайте ведущие действитегии...")', async () => {
+      const { pipeline, calls, captions } = setup(['a', 'b'], {
+        a: (c, onPartial) => after(600, () => {
+          onPartial?.(ruText(T2, 'Все адвай'));
+          onPartial?.(ruText(T2, 'Все адвайте ведущ'));
+          return after(400, () => ruText(T2, 'Все адвайте ведущие действитегии...'), c.signal);
+        }, c.signal),
+        b: () => after(900, () => ruText(T2, GOOD)),
+      }, { hedgeRequests: false, studentLanguages: ['ru'] }, { garble: new GarbleCheck(russian) });
+      pipeline.enqueue('teacher', second(4));
+      await vi.runAllTimersAsync();
+      expect(calls.map((c) => c.model)).toEqual(['a', 'b']);
+      expect(calls[0].signal?.aborted).toBe(true); // 끝까지 기다리지 않고 끊었다
+      expect(captions.some((c) => (c.translations.ru ?? '').includes('адвайте'))).toBe(false);
+      expect(captions.filter((c) => c.final)).toHaveLength(1);
+      expect(captions.at(-1)).toMatchObject({ transcript: T2, translations: { ru: GOOD }, final: true });
+    });
+
+    it('받는 동안은 몰랐어도 다 받은 답의 마지막 낱말이 없는 낱말이면 다른 모델로 다시 받는다 (실제 점검: "В грудах, будфте")', async () => {
+      const { pipeline, calls, captions } = setup(['a', 'b'], {
+        a: () => after(700, () => ruText('모둠별로', 'В грудах, будфте')),
+        b: () => after(800, () => ruText('모둠별로', 'По группам')),
+      }, { hedgeRequests: false, studentLanguages: ['ru'] }, { garble: new GarbleCheck(russian) });
+      pipeline.enqueue('teacher', second(2));
+      await vi.runAllTimersAsync();
+      expect(calls.map((c) => c.model)).toEqual(['a', 'b']);
+      expect(captions.filter((c) => c.final).map((c) => c.translations.ru)).toEqual(['По группам']);
+    });
+
+    it('다른 모델도 같은 낱말을 쓰면 그 답을 쓰고, 그 수업 동안은 그 낱말로 다시 묻지 않는다 (사전에 없는 한국 문화 낱말)', async () => {
+      const { pipeline, calls, captions } = setup(['a', 'b'], {
+        a: () => after(700, () => ruText('윷놀이를 했어요.', 'Мы играли в юттори.')),
+        b: () => after(800, () => ruText('윷놀이를 했어요.', 'Мы играли в юттори.')),
+      }, { hedgeRequests: false, studentLanguages: ['ru'] }, { garble: new GarbleCheck(russian) });
+      pipeline.enqueue('teacher', second(2));
+      await vi.runAllTimersAsync();
+      expect(calls.map((c) => c.model)).toEqual(['a', 'b']);
+      expect(captions.at(-1)).toMatchObject({ translations: { ru: 'Мы играли в юттори.' }, final: true });
+      pipeline.enqueue('teacher', second(2));
+      await vi.runAllTimersAsync();
+      expect(calls).toHaveLength(3); // 두 번째 문장은 처음 받은 답을 그대로 썼다 (다시 묻지 않음)
+      expect(captions.at(-1)).toMatchObject({ translations: { ru: 'Мы играли в юттори.' }, final: true });
+    });
+
+    it('쓸 수 있는 모델이 하나뿐이면 그 모델로 한 번만 더 받고, 그 답은 그대로 쓴다 (한 문장에 요청 2번까지)', async () => {
+      let n = 0;
+      const { pipeline, calls, captions } = setup(['a'], {
+        a: () => after(700, () => ruText('모둠별로', ++n === 1 ? 'В грудах, будфте' : 'По грyппам, будфте')),
+      }, { hedgeRequests: false, studentLanguages: ['ru'] }, { garble: new GarbleCheck(russian) });
+      pipeline.enqueue('teacher', second(2));
+      await vi.runAllTimersAsync();
+      expect(calls.map((c) => c.model)).toEqual(['a', 'a']);
+      expect(captions.filter((c) => c.final)).toHaveLength(1);
+      expect(captions.at(-1)).toMatchObject({ translations: { ru: 'По грyппам, будфте' }, final: true });
+    });
+
+    it('한글 받아쓰기에 완성형에 없는 음절이 나오면 다른 모델로 다시 받는다 (실제 점검: "입읐영녹체에섖…")', async () => {
+      const { pipeline, calls, captions } = setup(['a', 'b'], {
+        a: (c, onPartial) => after(600, () => {
+          onPartial?.({ lang: 'ko', transcript: '입읐영녹체에섖', translations: {} });
+          return after(600, () => ruText('입읐영녹체에섖행빛을이용해', 'В листьях'), c.signal);
+        }, c.signal),
+        b: () => after(900, () => ruText('잎의 엽록체에서 햇빛을 이용해', 'В хлоропластах листьев с помощью солнечного света')),
+      }, { hedgeRequests: false, studentLanguages: ['ru'] }, { garble: new GarbleCheck(russian) });
+      pipeline.enqueue('teacher', second(3));
+      await vi.runAllTimersAsync();
+      expect(calls.map((c) => c.model)).toEqual(['a', 'b']);
+      expect(captions.some((c) => c.transcript.includes('읐'))).toBe(false);
+      expect(captions.at(-1)).toMatchObject({ transcript: '잎의 엽록체에서 햇빛을 이용해', final: true });
+    });
   });
 
   it('첫 글자 뒤 답이 몇 초 안에 끝나지 않으면 그 요청을 끊고 다른 모델로 넘긴다', async () => {

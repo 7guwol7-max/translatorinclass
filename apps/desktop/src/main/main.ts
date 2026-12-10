@@ -34,6 +34,7 @@ import { AihubClient } from './providers/aihub';
 import { ProviderError } from './providers/errors';
 import { StudentLinkServer } from './lan/server';
 import { boundsFor, placeWindow, pointerZone, sameBounds, type DpiConversion } from './overlay-layout';
+import { GarbleCheck, WordFilter } from '../shared/garble';
 
 const DIST = __dirname;
 const RENDERER_DIR = path.join(DIST, 'renderer');
@@ -824,6 +825,16 @@ function registerIpc(): void {
 
 // ── 파이프라인 ─────────────────────────────────────────────────
 
+/** 러시아어 낱말 표 (없으면 한글 음절만 본다) */
+function loadRussianWords(): WordFilter | null {
+  try {
+    return new WordFilter(new Uint8Array(readFileSync(path.join(DIST, 'lexicon', 'ru-words.bloom'))));
+  } catch (error) {
+    console.warn('러시아어 낱말 표를 읽지 못했습니다', error);
+    return null;
+  }
+}
+
 function createPipeline(): void {
   const userData = app.getPath('userData');
   quota = new QuotaTracker(fileQuotaStore(userData), () => {
@@ -834,6 +845,7 @@ function createPipeline(): void {
   refreshPool();
   pipeline = new Pipeline({
     getSettings: () => settings.get(),
+    garble: new GarbleCheck(loadRussianWords(), () => settings.get().glossary),
     transcribe: async (model, wav, prompt, onPartial, signal) => {
       const key = await keys.get('gemini');
       if (!key) throw new ProviderError('auth', 'Gemini API 키가 없습니다');
