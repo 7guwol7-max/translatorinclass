@@ -82,15 +82,18 @@ describe('ModelPool', () => {
     expect(pool.pick(new Set(['b']))).toBe('c'); // 잰 적 없는 c(처음 짐작 3.3초)가 느린 a(12초)보다 먼저
   });
 
-  it('오류가 두 번 이어지면 30초 쉬고, 없어진 모델은 빼고, 저장된 속도를 이어 쓴다', () => {
+  it('오류가 두 번 이어지면 30초 쉬고, 쉼이 끝나도 오류가 잦아들 때까지 뒤로 미루며, 없어진 모델은 빼고, 저장된 속도를 이어 쓴다', () => {
     const pool = new ModelPool(quota(), { load: () => ({ b: { ttftMs: 900, totalMs: 1_000, samples: 5, updatedAt: Date.now() } }), save: () => undefined });
     pool.setCandidates(['a', 'b'], 'fast');
     expect(pool.pick()).toBe('b');
     pool.recordFailure('b');
-    expect(pool.pick()).toBe('b');
     pool.recordFailure('b');
+    expect(pool.isReady('b')).toBe(false);
     expect(pool.pick()).toBe('a');
     vi.advanceTimersByTime(31_000);
+    expect(pool.isReady('b')).toBe(true);
+    expect(pool.pick()).toBe('a');
+    vi.advanceTimersByTime(30 * 60_000); // 오류가 멎은 뒤 30분이면 다시 써 본다
     expect(pool.pick()).toBe('b');
     pool.markGone('b');
     expect(pool.list()).toEqual(['a']);
@@ -111,6 +114,53 @@ describe('ModelPool', () => {
     const later = new ModelPool(q, store);
     later.setCandidates(['a', 'b'], 'fast');
     expect(later.list()).toEqual(['a', 'b']);
+  });
+
+  it('서버 오류·무응답이 이어진 모델은 쉼이 끝나도 느려도 답하는 모델 뒤로 미루고, 시간이 지나면 다시 써 본다', () => {
+    const pool = new ModelPool(quota(), { load: () => null, save: () => undefined });
+    pool.setCandidates(['a', 'b', 'c'], 'fast');
+    pool.recordSuccess('c', 4_000, 5_500);
+    pool.recordSuccess('c', 4_000, 5_500);
+    expect(pool.pick()).toBe('a'); // 잰 적 없는 a 는 처음 짐작(2.5초)으로 빠르다고 본다
+    pool.recordFailure('a');
+    expect(pool.pick()).toBe('b');
+    pool.recordFailure('b');
+    expect(pool.pick()).toBe('c');
+    pool.recordFailure('a');
+    pool.recordFailure('b');
+    vi.advanceTimersByTime(31_000); // 30초 쉼이 끝나도
+    expect(pool.pick()).toBe('c');
+    vi.advanceTimersByTime(30 * 60_000);
+    expect(pool.pick()).toBe('a');
+    expect(pool.info().map((m) => m.latencyMs)).toEqual([null, null, 5_500]);
+  });
+
+  it('이번에 답한 모델은 서버 오류 한 번으로는 미루지 않고 두 번 이어지면 미루며, 연결 오류는 넣지 않고, 답하면 오류 기록을 지운다', () => {
+    const pool = new ModelPool(quota(), { load: () => null, save: () => undefined });
+    pool.setCandidates(['a', 'b'], 'fast');
+    pool.recordSuccess('a', 1_000, 1_500);
+    pool.recordSuccess('a', 1_000, 1_500);
+    pool.recordFailure('a', 'network');
+    expect(pool.expectedMs('a')).toBe(1_500);
+    pool.recordFailure('a');
+    expect(pool.expectedMs('a')).toBe(1_500);
+    vi.advanceTimersByTime(31_000); // 두 번 이어진 오류로 30초 쉰 뒤
+    expect(pool.pick()).toBe('a');
+    pool.recordFailure('a'); // 서버 오류가 두 번 이어짐
+    expect(pool.pick()).toBe('b');
+    pool.recordSuccess('a', 1_000, 1_500);
+    expect(pool.expectedMs('a')).toBe(1_500);
+    expect(pool.pick()).toBe('a');
+  });
+
+  it('다른 모델이 먼저 답해 끊긴 요청은 지금 보는 시간보다 빠르게 기록하지 않는다', () => {
+    const pool = new ModelPool(quota(), { load: () => null, save: () => undefined });
+    pool.setCandidates(['a', 'b'], 'fast');
+    const before = pool.expectedMs('b');
+    pool.recordSlow('b', 700); // 0.7초 만에 끊겼다고 1초짜리 모델이 되면 안 된다
+    expect(pool.expectedMs('b')).toBe(before);
+    pool.recordSlow('b', 4_000);
+    expect(pool.expectedMs('b')).toBeGreaterThan(before);
   });
 
   it('더 자연스러운 번역을 고르면 빠른 Lite 보다 Flash 를 먼저 쓴다', () => {
@@ -204,6 +254,19 @@ describe('Pipeline + 모델 묶음', () => {
     expect(calls.map((c) => c.model)).toEqual(['a', 'b']);
     expect(captions.at(-1)).toMatchObject({ transcript: 'b 가 받음', final: true });
     expect(statuses.filter((s) => s.level === 'error')).toHaveLength(0);
+  });
+
+  it('한 번도 답하지 못하고 서버 오류를 낸 모델은 다음 구간부터 느려도 답한 모델 뒤로 미룬다', async () => {
+    const { pipeline, calls, captions } = setup(['a', 'b'], {
+      a: () => after(300, () => { throw new ProviderError('server', '503'); }),
+      b: () => after(4_000, () => ok('b 가 받음')),
+    });
+    pipeline.enqueue('teacher', second(3));
+    await vi.advanceTimersByTimeAsync(5_000);
+    pipeline.enqueue('teacher', second(3));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(calls.map((c) => c.model)).toEqual(['a', 'b', 'b']);
+    expect(captions.filter((c) => c.final)).toHaveLength(2);
   });
 
   it('분당 한도(429)에 걸린 모델은 쉬게 하고 다른 모델로 바로 보내며, 알려준 한도 값을 배운다', async () => {

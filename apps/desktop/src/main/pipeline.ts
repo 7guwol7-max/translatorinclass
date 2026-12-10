@@ -614,7 +614,7 @@ export class Pipeline {
               }
               // 한도 초과(429)·잘못된 키·연결 실패는 사용량에 잡히지 않는다
               if (!NOT_COUNTED.has(err.kind)) quota.count(model);
-              if (FAILOVER.has(err.kind)) pool.recordFailure(model);
+              if (FAILOVER.has(err.kind)) pool.recordFailure(model, err.kind === 'network' ? 'network' : 'server');
               if (leader === a) leader = null;
               // 연결·서버 오류면 아직 안 써 본 다른 모델로 바로 넘긴다
               afterFailure(err);
