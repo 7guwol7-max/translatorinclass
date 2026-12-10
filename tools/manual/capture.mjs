@@ -339,6 +339,19 @@ async function main() {
     await done(s);
   }
 
+  // 3-1) 처음 쓰는 마이크로 수업을 시작: 선생님 목소리를 익히는 중 (첫 문장을 다 듣기 전에 찍는다)
+  {
+    const state = clone(BASE);
+    state.settings.micVoiceLevels = {};
+    const s = await open(state);
+    const { page } = s;
+    await page.click('#bigStart');
+    await page.waitForFunction(() => !document.getElementById('skipVoiceLearn')?.classList.contains('hidden'), null, { timeout: 5000 });
+    await page.waitForTimeout(250);
+    await shot(page, 'class-learning', { clip: '.hero', marks: [{ sel: ['#heroTitle', '#heroSub'], n: 1, pad: 6 }, { sel: '#skipVoiceLearn', n: 2, pad: 4 }] });
+    await done(s);
+  }
+
   // 4) 자막 창: 수업 슬라이드 위에 뜬 모습, 마우스를 올렸을 때 도구 막대
   {
     const state = clone(BASE);

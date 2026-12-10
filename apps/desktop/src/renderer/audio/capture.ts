@@ -17,6 +17,10 @@ export interface MicCaptureOptions {
   /** 지난번에 배운 이 마이크의 교사 목소리 크기 (dB) */
   voiceDb?: number | null;
   onVoiceLevel?: (db: number) => void;
+  /** 교사 목소리를 모르면 익힐 때까지 구간을 보내지 않는다 (처음 쓰는 마이크) */
+  holdUntilVoice?: boolean;
+  /** 마이크 시험: 교사가 직접 말하는 중이라 처음 들린 또렷한 말로 바로 목소리를 익힌다 */
+  calibrating?: boolean;
 }
 
 /** 보내기 전에 소리를 이 크기(최고점)까지 키운다 (자동 음량 조절을 끄므로 작게 들어온 마이크 대비) */
@@ -68,6 +72,8 @@ export class MicCapture {
       sensitivity: this.sensitivity,
       voiceDb: this.options.voiceDb ?? null,
       onVoiceLevel: this.options.onVoiceLevel,
+      holdUntilVoice: this.options.holdUntilVoice,
+      calibrating: this.options.calibrating,
     });
     this.stream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -111,6 +117,16 @@ export class MicCapture {
   /** 지금 배운 교사 목소리 크기 (dB) */
   voiceLevel(): number | null {
     return this.segmenter?.voiceLevel() ?? null;
+  }
+
+  /** 교사 목소리를 익힐 때까지 기다리는 중인지 */
+  isHolding(): boolean {
+    return this.segmenter?.isHolding() ?? false;
+  }
+
+  /** 목소리를 익히지 않고 바로 보내기 시작한다 */
+  releaseHold(): void {
+    this.segmenter?.releaseHold();
   }
 
   async stop(): Promise<void> {

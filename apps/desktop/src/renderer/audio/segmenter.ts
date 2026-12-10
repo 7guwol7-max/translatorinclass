@@ -91,6 +91,17 @@ export interface SegmenterOptions {
   voiceDb?: number | null;
   /** 배운 목소리 크기가 바뀜 */
   onVoiceLevel?(db: number): void;
+  /**
+   * 교사 목소리 크기를 아직 모르면 배울 때까지 구간을 보내지 않는다 (처음 쓰는 마이크).
+   * 목소리를 모를 때는 멀리서 떠드는 소리와 교사 말을 소리만으로 확실히 가를 수 없어, 교사가 한 문장 말해 목소리를 익힐 때까지 기다린다.
+   * 목소리를 익힌 그 구간은 '확실하지 않음'으로 보내고, 그다음부터는 평소처럼 보낸다.
+   */
+  holdUntilVoice?: boolean;
+  /**
+   * 마이크 시험처럼 교사가 직접 말하는 중: 처음 들린 또렷한 말로 바로 목소리를 익힌다.
+   * 수업 중에는 처음 익힐 때 '마이크 가까이에서 한 사람이 말한 소리'인지 더 엄하게 본다 (멀리서 떠드는 소리를 교사 목소리로 익히지 않게).
+   */
+  calibrating?: boolean;
 }
 
 const SAMPLE_RATE = 16000;
@@ -120,6 +131,15 @@ const LEARN_MIN_RANGE_DB = 18;
 /** 더 큰 목소리는 빨리 따라가고(교사), 작은 목소리 쪽으로는 천천히 내려간다 */
 const VOICE_RISE = 0.5;
 const VOICE_FALL = 0.1;
+/** 한 번에 이만큼(dB)까지만 올린다 (갑자기 크게 소리친 한 번에 기준이 확 올라가지 않게) */
+const VOICE_MAX_STEP_DB = 6;
+/**
+ * 수업 중 처음 익힐 때(목소리를 모를 때): 크기 폭이 이 이상이거나(말과 말 사이가 조용할 만큼 가까이에서 말함),
+ * 말소리의 선형예측 잔차 첨도가 이 이상이어야(성대 떨림이 울림·여러 목소리에 묻히지 않고 또렷함) 교사 목소리로 익힌다.
+ * 멀리서 떠드는 소리는 울림과 여러 목소리가 섞여 둘 다 낮다.
+ */
+const FIRST_VOICE_MIN_RANGE_DB = 24;
+const FIRST_VOICE_MIN_KURTOSIS = 3.45;
 /** 주변 소리: 최근 3초 소리 크기의 하위 20% — 모둠 활동처럼 계속 떠드는 소리도 여기에 잡힌다 */
 const AMBIENT_FRAMES = 94;
 const AMBIENT_PERCENTILE = 0.2;
@@ -188,12 +208,27 @@ export class Segmenter {
   private softQuiet = 0;
   private utterance = 0;
   private streamBuf: Frame[] = [];
+  /** 목소리를 익힐 때까지 구간을 보내지 않는 중 */
+  private holding: boolean;
+  /** 이번 말 덩이를 Live 로 흘려 보내는 중 (기다리는 동안 시작한 말은 흘려 보내지 않는다) */
+  private streaming = false;
 
   constructor(private readonly opts: SegmenterOptions) {
     this.params = opts.params;
     this.sensitivity = opts.sensitivity ?? 'normal';
     const stored = opts.voiceDb;
     if (typeof stored === 'number' && Number.isFinite(stored)) this.voiceDb = Math.max(-80, Math.min(0, stored));
+    this.holding = opts.holdUntilVoice === true && this.voiceDb === null;
+  }
+
+  /** 목소리를 익힐 때까지 구간을 보내지 않는 중인지 */
+  isHolding(): boolean {
+    return this.holding;
+  }
+
+  /** 목소리를 익히지 않고 바로 보내기 시작한다 (그동안의 구간은 '확실하지 않음'으로 보낸다) */
+  releaseHold(): void {
+    this.holding = false;
   }
 
   setParams(params: SegmenterParams): void {
@@ -347,6 +382,7 @@ export class Segmenter {
   private begin(gate: number, continued = false): void {
     if (!continued) {
       this.utterance = nextUtterance++;
+      this.streaming = !this.holding;
       this.streamPush([...this.preRoll, ...this.onset]);
       this.opts.onOnset?.();
     }
@@ -369,8 +405,10 @@ export class Segmenter {
     this.frames = [];
     this.trailingSilence = 0;
     this.softQuiet = 0;
+    const wasHolding = this.holding;
     const segment = this.keepSegment(frames, this.segGate, force);
-    if (segment) this.opts.onSegment(segment.pcm, { utterance: this.utterance, speechSec: segment.speechSec, endedAgoMs, doubtful: segment.doubtful });
+    // 기다리는 중에는 목소리를 익힌 구간(이 구간으로 기다림이 끝남)만 보낸다
+    if (segment && !(wasHolding && this.holding)) this.opts.onSegment(segment.pcm, { utterance: this.utterance, speechSec: segment.speechSec, endedAgoMs, doubtful: segment.doubtful });
     if (!continuing) this.streamEnd();
   }
 
@@ -387,22 +425,34 @@ export class Segmenter {
     if (range < BABBLE_RANGE_DB && (this.voiceDb === null || level < this.voiceDb - BABBLE_BELOW_VOICE_DB)) return null;
     // 배우기 전의 목소리 크기로 판단한다 (이 구간으로 처음 배우는 경우도 확실하지 않음)
     const doubtful = this.voiceDb === null || level < this.voiceDb - DOUBT_BELOW_VOICE_DB;
-    if (speechSec >= LEARN_MIN_SPEECH_SEC && range >= LEARN_MIN_RANGE_DB) this.learnVoice(level);
+    // 목소리는 교사 목소리 크기 근처의 또렷한 말로만 배운다: 한참 작은 소리(멀리서 떠드는 소리)로 배우면 기준이 내려가 잡담을 더 받게 된다
+    if (speechSec >= LEARN_MIN_SPEECH_SEC && range >= LEARN_MIN_RANGE_DB) {
+      const learn = this.voiceDb !== null ? !doubtful : this.opts.calibrating === true || this.looksClose(frames, level, range);
+      if (learn) this.learnVoice(level);
+    }
     const out = new Float32Array(frames.length * FRAME);
     frames.forEach((f, i) => out.set(f.samples, i * FRAME));
     return { pcm: out, speechSec, doubtful };
   }
 
+  /** 목소리를 처음 익힐 때: 마이크 가까이에서 한 사람이 또렷하게 말한 소리인지 */
+  private looksClose(frames: Frame[], level: number, range: number): boolean {
+    if (range >= FIRST_VOICE_MIN_RANGE_DB) return true;
+    const loud = frames.filter((f) => f.p >= ONSET_P && f.db >= level - 15).map((f) => residualKurtosis(f.samples));
+    return loud.length > 0 && percentile(loud, 0.5) >= FIRST_VOICE_MIN_KURTOSIS;
+  }
+
   /** 받아들인 구간의 목소리 크기(크게 말한 부분)로 교사 목소리 크기를 배운다 */
   private learnVoice(level: number): void {
     const prev = this.voiceDb;
-    const next = prev === null ? level : prev + (level - prev) * (level > prev ? VOICE_RISE : VOICE_FALL);
+    const next = prev === null ? level : prev + Math.min(VOICE_MAX_STEP_DB, (level - prev) * (level > prev ? VOICE_RISE : VOICE_FALL));
     this.voiceDb = Math.round(next * 10) / 10;
+    this.holding = false; // 목소리를 익혔으니 기다림 끝
     if (prev === null || Math.abs(this.voiceDb - prev) >= 0.3) this.opts.onVoiceLevel?.(this.voiceDb);
   }
 
   private streamPush(frames: Frame[]): void {
-    if (!this.opts.stream || frames.length === 0) return;
+    if (!this.opts.stream || !this.streaming || frames.length === 0) return;
     this.streamBuf.push(...frames);
     if (this.streamBuf.length >= STREAM_FRAMES) this.streamFlush();
   }
@@ -416,9 +466,10 @@ export class Segmenter {
   }
 
   private streamEnd(): void {
-    if (!this.opts.stream) return;
+    if (!this.opts.stream || !this.streaming) return;
     this.streamFlush();
     this.opts.stream.end(this.utterance);
+    this.streaming = false;
   }
 }
 
@@ -456,6 +507,57 @@ export class PeriodicityDetector implements SpeechDetector {
     this.prev = Math.max(p, this.prev * 0.6);
     return this.prev;
   }
+}
+
+/**
+ * 선형예측(16차) 잔차의 첨도: 마이크 가까이에서 말한 목소리는 성대가 닫힐 때마다 잔차가 뾰족하게 튀어 크다 (보통 4~8).
+ * 멀리서 울려 들리거나 여러 사람 목소리가 겹치면 잔차가 고르게 퍼져 3(고른 잡음) 가까이로 낮아진다.
+ */
+export function residualKurtosis(frame: Float32Array): number {
+  const n = frame.length;
+  const order = 16;
+  const pre = new Float64Array(n);
+  pre[0] = frame[0];
+  for (let i = 1; i < n; i++) pre[i] = frame[i] - 0.97 * frame[i - 1];
+  const r = new Float64Array(order + 1);
+  for (let k = 0; k <= order; k++) {
+    let sum = 0;
+    for (let i = k; i < n; i++) sum += hamming(i, n) * pre[i] * hamming(i - k, n) * pre[i - k];
+    r[k] = sum;
+  }
+  if (!(r[0] > 0)) return 3;
+  r[0] *= 1 + 1e-9;
+  // 레빈슨-더빈
+  const a = new Float64Array(order + 1);
+  a[0] = 1;
+  let err = r[0];
+  for (let i = 1; i <= order; i++) {
+    let acc = r[i];
+    for (let j = 1; j < i; j++) acc += a[j] * r[i - j];
+    const k = -acc / err;
+    const prev = a.slice();
+    for (let j = 1; j < i; j++) a[j] = prev[j] + k * prev[i - j];
+    a[i] = k;
+    err *= 1 - k * k;
+    if (err <= 0) break;
+  }
+  let m2 = 0;
+  let m4 = 0;
+  for (let i = order; i < n; i++) {
+    let e = pre[i];
+    for (let j = 1; j <= order; j++) e += a[j] * pre[i - j];
+    const e2 = e * e;
+    m2 += e2;
+    m4 += e2 * e2;
+  }
+  const count = n - order;
+  m2 /= count;
+  m4 /= count;
+  return m2 > 0 ? m4 / (m2 * m2) : 3;
+}
+
+function hamming(i: number, n: number): number {
+  return 0.54 - 0.46 * Math.cos((2 * Math.PI * i) / (n - 1));
 }
 
 function percentile(values: number[], q: number): number {

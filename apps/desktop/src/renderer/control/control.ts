@@ -33,6 +33,13 @@ let pressure: QuotaPressure = 'normal';
 let overlayVisible = true;
 let displays: DisplayInfo[] = [];
 let liveStatus: LiveStatus | null = null;
+/** 처음 쓰는 교사 마이크: 선생님 목소리를 익힐 때까지 자막을 보내지 않는 중 (heldFrames: 그동안 말소리로 받은 칸 수) */
+let voiceLearning: { capture: MicCapture; heldFrames: number; hinted: boolean } | null = null;
+/** 목소리를 익히지 못한 채 말소리를 이만큼(약 8초) 받으면 마이크 가까이에서 말하거나 바로 시작하라고 알린다 */
+const VOICE_LEARN_HINT_FRAMES = 250;
+/** 목소리를 익힌 때 (익혔다는 안내를 몇 초 동안 수업 화면에 둔다) */
+let voiceLearnedAt = -Infinity;
+const VOICE_LEARNED_NOTE = '목소리를 익혔어요 ✓ 이제 말하면 자막이 떠요. 이보다 한참 작은 소리(멀리서 떠드는 소리)는 보내지 않아요.';
 const levels = { teacher: -90, student: -90 };
 /** 마이크마다 지금 말소리로 받는 문턱(dB)과 마지막으로 말소리를 받은 시각 */
 const gates = { teacher: -90, student: -90 };
@@ -66,7 +73,7 @@ function voiceLevelFor(deviceId: string): number | null {
 }
 
 const pendingVoice = new Map<string, number>();
-const flushVoiceLevels = debounce(() => {
+function saveVoiceLevels(): void {
   if (pendingVoice.size === 0) return;
   const next = { ...settings.micVoiceLevels };
   // 최근에 쓴 마이크가 뒤로 가게 (설정에는 10개까지만 남는다)
@@ -76,11 +83,15 @@ const flushVoiceLevels = debounce(() => {
   }
   pendingVoice.clear();
   void save({ micVoiceLevels: next });
-}, 5_000);
+}
+const flushVoiceLevels = debounce(saveVoiceLevels, 5_000);
 
 function rememberVoiceLevel(deviceId: string, db: number): void {
-  pendingVoice.set(micKey(deviceId), Math.round(db * 10) / 10);
-  flushVoiceLevels();
+  const key = micKey(deviceId);
+  pendingVoice.set(key, Math.round(db * 10) / 10);
+  // 처음 익힌 목소리는 바로 저장한다 (곧바로 끄더라도 다음 수업에 다시 익히지 않게)
+  if (settings.micVoiceLevels[key] === undefined) saveVoiceLevels();
+  else flushVoiceLevels();
 }
 
 function debounce<A extends unknown[]>(fn: (...args: A) => void, ms: number) {
@@ -339,7 +350,10 @@ function renderLatency(ms: number | null): void {
   const live = liveStatus?.state === 'on' ? 'Live · ' : '';
   const text = listening && ms !== null ? `${live}말이 끝나고 약 ${(ms / 1000).toFixed(1)}초 뒤 번역이 보여요` : '';
   $('topLatency').textContent = text;
-  if (listening) $('heroSub').textContent = text || '말하면 몇 초 안에 자막이 떠요. 자막 창 위에 마우스를 올리면 멈출 수 있어요.';
+  // 목소리를 익히는 동안과 막 익힌 뒤 잠깐은 그 안내를 그대로 둔다
+  if (!listening || voiceLearning) return;
+  $('heroSub').textContent =
+    performance.now() - voiceLearnedAt < 10_000 ? VOICE_LEARNED_NOTE : text || '말하면 몇 초 안에 자막이 떠요. 자막 창 위에 마우스를 올리면 멈출 수 있어요.';
 }
 
 function renderLink(link: StudentLinkStatus): void {
@@ -460,12 +474,22 @@ function note(level: StatusMessage['level'], text: string): void {
 function renderListening(): void {
   $('startStop').classList.toggle('stop', listening);
   $('startStopLabel').textContent = listening ? '수업 끝내기' : '수업 시작';
+  const learning = listening && voiceLearning !== null;
   $('state').className = `status-pill ${listening ? 'on' : 'off'}`;
-  $('stateText').textContent = listening ? '듣는 중' : '대기 중';
+  $('stateText').textContent = learning ? '목소리 익히는 중' : listening ? '듣는 중' : '대기 중';
   const big = $('bigStart');
   big.classList.toggle('stop', listening);
   big.setAttribute('aria-label', listening ? '수업 끝내기' : '수업 시작');
   document.querySelector('.hero')?.classList.toggle('on', listening);
+  $('skipVoiceLearn').classList.toggle('hidden', !learning);
+  if (learning) {
+    $('heroTitle').textContent = '선생님 목소리를 익히는 중이에요';
+    $('heroSub').textContent = voiceLearning?.hinted
+      ? '아직 목소리를 익히지 못했어요. 마이크 가까이에서 평소처럼 한 문장 말하거나, 아래 버튼을 눌러 바로 시작하세요.'
+      : '이 마이크로는 처음이라 목소리 크기부터 익혀요. 평소 수업하듯 한 문장 말해 주세요 — 익히면 바로 자막이 떠요.';
+    renderLatency(null);
+    return;
+  }
   $('heroTitle').textContent = listening ? '듣고 있어요' : hasGeminiKey ? '수업을 시작할 준비가 됐어요' : '먼저 Gemini 키가 필요해요';
   $('heroSub').textContent = listening
     ? '말하면 몇 초 안에 자막이 떠요. 자막 창 위에 마우스를 올리면 멈출 수 있어요.'
@@ -592,13 +616,19 @@ async function startCaptures(): Promise<void> {
   if (studentMic && studentMic !== teacherMic) specs.push({ deviceId: studentMic, channel: 'student', meter: 'student' });
   for (const spec of specs) {
     let warmAt = 0;
-    const capture = new MicCapture({
+    // 교사 마이크인데 이 마이크의 목소리 크기를 아직 모르면, 한 문장 들어 익힐 때까지 자막을 보내지 않는다
+    const hold = spec.meter === 'teacher' && voiceLevelFor(spec.deviceId) === null;
+    const capture: MicCapture = new MicCapture({
       deviceId: spec.deviceId,
       onSegment: (pcm, info) => api.sendSegment(spec.channel, pcm, info),
       onLevel: (db, speaking, gate) => {
         levels[spec.meter] = Math.max(levels[spec.meter], db);
         gates[spec.meter] = gate;
         if (!speaking) return;
+        if (voiceLearning?.capture === capture && ++voiceLearning.heldFrames >= VOICE_LEARN_HINT_FRAMES && !voiceLearning.hinted) {
+          voiceLearning.hinted = true;
+          renderListening();
+        }
         const now = performance.now();
         speakingAt[spec.meter] = now;
         // 말하는 동안 1초마다 알려 연결을 미리 열어 둔다 (말이 끝나면 바로 보내도록)
@@ -609,7 +639,11 @@ async function startCaptures(): Promise<void> {
       },
       sensitivity: settings.micSensitivity,
       voiceDb: voiceLevelFor(spec.deviceId),
-      onVoiceLevel: (db) => rememberVoiceLevel(spec.deviceId, db),
+      onVoiceLevel: (db) => {
+        rememberVoiceLevel(spec.deviceId, db);
+        if (voiceLearning?.capture === capture && !capture.isHolding()) endVoiceLearning('learned');
+      },
+      holdUntilVoice: hold,
       // Live 모드면 말하는 동안 소리를 바로 보낸다 (설정을 수업 중에 바꿔도 따라간다)
       stream: {
         audio: (utterance, pcm) => {
@@ -623,6 +657,7 @@ async function startCaptures(): Promise<void> {
     capture.setTuning(settings.latencyMode, pressure);
     await capture.start();
     captures.push(capture);
+    if (hold && capture.isHolding()) voiceLearning = { capture, heldFrames: 0, hinted: false };
     if (capture.fallback) {
       note('warn', '말소리 판별 모델을 불러오지 못해 간단한 방식으로 말소리를 구분합니다. 잡음이 자막으로 나올 수 있어요. 프로그램을 다시 설치해 주세요.');
     }
@@ -633,6 +668,7 @@ async function startCaptures(): Promise<void> {
 async function stopCaptures(): Promise<void> {
   const current = captures;
   captures = [];
+  voiceLearning = null;
   await Promise.all(current.map((c) => c.stop()));
 }
 
@@ -640,6 +676,7 @@ async function restartCaptures(): Promise<void> {
   await stopCaptures();
   try {
     await startCaptures();
+    renderListening();
     note('info', '마이크 설정을 바꿔 다시 연결했습니다.');
   } catch (error) {
     await stop(`마이크를 열지 못했습니다: ${String(error)}`);
@@ -666,11 +703,28 @@ async function start(): Promise<void> {
   }
   listening = true;
   renderListening();
-  note('info', '듣기 시작');
+  note('info', voiceLearning ? '듣기 시작 — 이 마이크로는 처음이라 선생님 목소리부터 익힙니다' : '듣기 시작');
+}
+
+/** 목소리 익히기를 마친다: learned(한 문장 듣고 익힘) 또는 skipped(선생님이 바로 시작을 누름) */
+function endVoiceLearning(how: 'learned' | 'skipped'): void {
+  const learning = voiceLearning;
+  if (!learning) return;
+  voiceLearning = null;
+  if (how === 'skipped') {
+    learning.capture.releaseHold();
+    note('warn', '목소리를 익히지 않고 시작합니다. 익히기 전에는 멀리서 떠드는 소리가 자막으로 나올 수 있어요.');
+  } else {
+    voiceLearnedAt = performance.now();
+    note('info', '선생님 목소리를 익혔어요 — 이제부터 자막을 띄웁니다');
+  }
+  renderListening();
 }
 
 async function stop(reason?: string): Promise<void> {
   await stopCaptures(); // 남은 말을 먼저 보내고
+  saveVoiceLevels();
+  voiceLearnedAt = -Infinity;
   await api.stopSession();
   listening = false;
   renderListening();
@@ -1023,6 +1077,7 @@ async function startWizMic(): Promise<void> {
     sensitivity: settings.micSensitivity,
     // 처음부터 다시 배운다: 이번에 말한 목소리 크기를 이 마이크의 기준으로 기억한다
     onVoiceLevel: (db) => rememberVoiceLevel(deviceId, db),
+    calibrating: true,
   });
   try {
     await wizCapture.start();
@@ -1144,6 +1199,7 @@ function bindMicTest(): void {
       sensitivity: settings.micSensitivity,
       // 처음부터 다시 배운다: 이번에 말한 목소리 크기를 이 마이크의 기준으로 기억한다
       onVoiceLevel: (db) => rememberVoiceLevel(deviceId, db),
+      calibrating: true,
     });
     try {
       await micTest.start();
@@ -1164,6 +1220,7 @@ function bind(): void {
   document.querySelectorAll<HTMLElement>('[data-open]').forEach((b) => b.addEventListener('click', () => void api.openExternal(b.dataset.open ?? '')));
 
   $('startStop').addEventListener('click', () => void toggle());
+  $('skipVoiceLearn').addEventListener('click', () => endVoiceLearning('skipped'));
   $('bigStart').addEventListener('click', () => {
     if (!hasGeminiKey && !listening) openWizard(1);
     else void toggle();
