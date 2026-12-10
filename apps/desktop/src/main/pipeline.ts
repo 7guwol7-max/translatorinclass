@@ -428,7 +428,17 @@ export class Pipeline {
 
     const wav = encodeWav(batch.pcm);
     const audioSec = durationSec(batch.pcm);
-    let result = cleanResult(await this.race(model, wav, audioSec, prompt, onPartial));
+    let result: SegmentResult;
+    try {
+      result = cleanResult(await this.race(model, wav, audioSec, prompt, onPartial));
+    } catch (error) {
+      // 받는 중 보여준 자막을 남기지 않는다 (실제 점검: 응답이 끊겨 다시 보냈더니 처음 보여준 '미국 지질조사국'이 번역 없이 화면에 남음).
+      // 이어받던 앞 문장은 원래대로 되돌려 다시 이어받게 하고, 다시 보내면 같은 자리(말한 순서)에 쓴다
+      retract(lastPartial ?? { lang: '', transcript: '', translations: {} }, false);
+      if (open) this.open = open;
+      batch.slot ??= { id: ownId, seq, ts: ownTs };
+      throw error;
+    }
     if (!result.transcript && lastPartial) result = cleanResult(lastPartial);
     let noise = this.noise(result, batch);
     // 언어를 잘못 붙였으면(예: 베트남어 문장을 ko 로) 화자를 정해 한 번 더 물어 필요한 번역을 받는다 (잡음이면 묻지 않는다)
