@@ -56,7 +56,7 @@ src/
   - 구간과 함께 `SegmentInfo`(말 번호, 말소리 길이, 쉼을 기다린 시간)를 보내, 지연은 실제로 말이 끝난 때부터 잰다
   - 모델 파일을 못 읽으면 `PeriodicityDetector`(소리의 주기성)로 대신하고 화면에 알린다
 - 모델: 키로 쓸 수 있는 Flash/Flash-Lite 를 최대 6개 묶고(`rankGeminiCandidates`), 요청마다 잰 시간으로 가장 빠른 것을 고른다(`ModelPool`). 첫 글자가 2.5~5초 안에 안 오면 다른 모델로 한 번 더 보내고(최근 요청의 25%까지), 10초 동안 아무것도 안 오면 끊고 넘긴다
-- 구간 → IPC(`audio:segment`) → `Pipeline` → `GeminiClient.transcribe`(WAV inline + 지시문 + 직전 문맥 + 용어집, 생각 단계 최소)
+- 구간 → IPC(`audio:segment`) → `Pipeline` → `GeminiClient.transcribe`(WAV inline + 지시문 + 직전 문맥 + 용어집, 생각 단계 최소: MINIMAL, 거부하는 모델은 LOW)
 - 응답은 `generateContentStream` 으로 받아 `parsePartialJson` 으로 끊긴 JSON 을 읽고, 받아쓰기·번역이 나오는 대로 `final:false` 자막으로 먼저 보낸 뒤 `final:true` 로 확정
 - 거르기(`shared/filters.ts`): 소리 표시(`[음악]` 등)는 지우고, 빈 글·추임새만 있는 글·영상 인사말과 자막 제작 문구(한·영·러·베·일·중)·말소리 길이보다 지나치게 긴 글·최근 자막의 되풀이는
   화면에 내보내지 않는다. 받는 중에 이미 보였으면 `removed:true` 로 지운다 (컨트롤 패널·자막 창·학생 링크 SSE `remove`)

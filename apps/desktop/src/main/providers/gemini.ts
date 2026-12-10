@@ -12,16 +12,27 @@ import { ProviderError, classifyGeminiError } from './errors';
 
 const REQUEST_TIMEOUT_MS = 30_000;
 
-/** 지연을 줄이려고 '생각' 단계를 최소로. 모델이 이 옵션을 거부하면 다음부터 빼고 보낸다 */
-export function thinkingFor(model: string): ThinkingConfig | undefined {
-  if (/^gemini-2\.5-flash/.test(model)) return { thinkingBudget: 0 };
-  if (/^gemini-([3-9]|\d{2,})/.test(model)) return { thinkingLevel: ThinkingLevel.MINIMAL };
-  return undefined;
+/**
+ * 지연을 줄이려고 '생각' 단계를 가장 낮게. 앞에서부터 써 보고, 모델이 거부하면(400) 다음 것으로 다시 보내고 기억한다.
+ * 생각 옵션을 아예 빼면 모델 기본값(깊게 생각)이라 한참 늦으므로, 낮은 단계를 먼저 다 써 본다
+ * (예: gemini-3.8-flash 는 MINIMAL 을 거부한다 → LOW).
+ */
+export function thinkingOptions(model: string): (ThinkingConfig | undefined)[] {
+  if (/^gemini-2\.5-flash/.test(model)) return [{ thinkingBudget: 0 }, undefined];
+  if (/^gemini-([3-9]|\d{2,})/.test(model)) return [{ thinkingLevel: ThinkingLevel.MINIMAL }, { thinkingLevel: ThinkingLevel.LOW }, undefined];
+  return [undefined];
+}
+
+/** 생각 옵션을 거부한 오류인지 (예: "Thinking level MINIMAL is not supported for this model", 400) */
+function rejectsThinking(error: unknown): boolean {
+  const message = String((error as { message?: unknown })?.message ?? error);
+  return /thinking/i.test(message) && /\b400\b|INVALID_ARGUMENT|not supported/i.test(message);
 }
 
 export class GeminiClient {
   private readonly ai: GoogleGenAI;
-  private readonly noThinkingOption = new Set<string>();
+  /** 모델마다 받아 준 생각 옵션 (thinkingOptions 의 몇 번째) */
+  private readonly thinkingStep = new Map<string, number>();
 
   constructor(apiKey: string) {
     // 재시도는 파이프라인이 한도를 보면서 직접 한다 (SDK 가 429 를 자동 재시도하면 무료 한도가 낭비됨)
@@ -36,22 +47,20 @@ export class GeminiClient {
     onPartial?: (partial: SegmentResult) => void,
     signal?: AbortSignal,
   ): Promise<SegmentResult> {
-    const thinking = this.noThinkingOption.has(model) ? undefined : thinkingFor(model);
-    try {
-      return await this.stream(model, wav, prompt, thinking, onPartial, signal);
-    } catch (error) {
-      if (signal?.aborted) throw new ProviderError('aborted', '요청을 취소했습니다');
-      const message = String((error as { message?: unknown })?.message ?? error);
-      if (thinking && /thinking/i.test(message) && /\b400\b|INVALID_ARGUMENT|not supported/i.test(message)) {
-        this.noThinkingOption.add(model);
-        try {
-          return await this.stream(model, wav, prompt, undefined, onPartial, signal);
-        } catch (retryError) {
-          if (signal?.aborted) throw new ProviderError('aborted', '요청을 취소했습니다');
-          throw classifyGeminiError(retryError);
+    const options = thinkingOptions(model);
+    for (;;) {
+      const step = Math.min(this.thinkingStep.get(model) ?? 0, options.length - 1);
+      const thinking = options[step];
+      try {
+        return await this.stream(model, wav, prompt, thinking, onPartial, signal);
+      } catch (error) {
+        if (signal?.aborted) throw new ProviderError('aborted', '요청을 취소했습니다');
+        if (thinking && step < options.length - 1 && rejectsThinking(error)) {
+          this.thinkingStep.set(model, step + 1); // 거부된 요청은 무료 사용량에 잡히지 않는다
+          continue;
         }
+        throw classifyGeminiError(error);
       }
-      throw classifyGeminiError(error);
     }
   }
 
