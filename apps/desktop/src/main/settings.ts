@@ -47,6 +47,15 @@ export function sanitizeSettings(input: Partial<Settings>, base: Settings = DEFA
   const sm = str(input.studentMicId, 300);
   if (sm !== undefined) s.studentMicId = sm;
   if (input.teacherMicMode === 'teacher' || input.teacherMicMode === 'auto') s.teacherMicMode = input.teacherMicMode;
+  if (input.micSensitivity === 'low' || input.micSensitivity === 'normal' || input.micSensitivity === 'high') s.micSensitivity = input.micSensitivity;
+  if (input.micVoiceLevels && typeof input.micVoiceLevels === 'object' && !Array.isArray(input.micVoiceLevels)) {
+    // 마이크별로 배운 교사 목소리 크기 (dB). 최근에 쓴 마이크 10개까지
+    const levels: Record<string, number> = {};
+    for (const [id, db] of Object.entries(input.micVoiceLevels as Record<string, unknown>).slice(-10)) {
+      if (id.length <= 300 && typeof db === 'number' && Number.isFinite(db)) levels[id] = Math.round(Math.min(0, Math.max(-90, db)) * 10) / 10;
+    }
+    s.micVoiceLevels = levels;
+  }
   s.dailyRequestLimit = int(input.dailyRequestLimit, 1, 100_000) ?? s.dailyRequestLimit;
   s.requestsPerMinute = int(input.requestsPerMinute, 1, 1_000) ?? s.requestsPerMinute;
   const glossary = str(input.glossary, 20_000);

@@ -16,6 +16,9 @@ export type OverlayAnchor =
 /** 자막 속도: 빠르게(문장마다 바로) / 보통 / 절약(길게 묶어 한도 아낌) */
 export type LatencyMode = 'fast' | 'balanced' | 'saving';
 
+/** 말소리 감도: low = 가까이에서 말한 큰 목소리만 / normal / high = 작은 목소리도 */
+export type MicSensitivity = 'low' | 'normal' | 'high';
+
 export interface Bounds {
   x: number;
   y: number;
@@ -58,6 +61,10 @@ export interface Settings {
   studentMicId: string;
   /** teacher: 교사 마이크는 한국어 고정 / auto: 한 마이크로 교사·학생 모두 (언어로 구분) */
   teacherMicMode: 'teacher' | 'auto';
+  /** 말소리 감도: 배운 교사 목소리 크기보다 얼마나 작은 소리까지 받을지 */
+  micSensitivity: MicSensitivity;
+  /** 마이크마다 배운 교사 목소리 크기 (dB). 장치 id → 값 ('' = 기본 마이크) */
+  micVoiceLevels: Record<string, number>;
   /** 모델별 일일 요청 한도 기본값 (Google 이 429 로 알려 주면 그 값을 배워 씀) */
   dailyRequestLimit: number;
   /** 모델별 분당 요청 한도 기본값 */
@@ -102,6 +109,8 @@ export const DEFAULT_SETTINGS: Settings = {
   teacherMicId: '',
   studentMicId: '',
   teacherMicMode: 'auto',
+  micSensitivity: 'normal',
+  micVoiceLevels: {},
   dailyRequestLimit: 500,
   requestsPerMinute: 15,
   glossary: '',
@@ -131,6 +140,20 @@ export interface Caption {
   latencyMs: number;
   /** false 면 아직 받는 중 (같은 id 로 다시 온다) */
   final: boolean;
+  /** true 면 이 자막을 지운다 (받는 중에 보여줬지만 잡음·지어낸 글로 판단됨) */
+  removed?: boolean;
+}
+
+/** 화면이 끊은 말 구간의 정보 */
+export interface SegmentInfo {
+  /** 쉼에서 끊은 말 한 덩이 번호 (길어서 강제로 자른 구간들은 같은 번호). Live 모드에서 같은 말의 소리와 구간을 잇는다 */
+  utterance: number;
+  /** 말소리로 판별된 길이 (초) */
+  speechSec: number;
+  /** 말이 끝난 뒤 쉼을 확인하느라 기다린 시간 (ms, 말하는 중에 자른 구간은 0) */
+  endedAgoMs: number;
+  /** 교사 목소리 크기를 아직 모르거나 그보다 한참 작은 소리 (멀리서 들린 말·떠드는 소리일 수 있다) */
+  doubtful?: boolean;
 }
 
 export type QuotaPressure = 'normal' | 'saving' | 'exhausted';
@@ -276,8 +299,9 @@ export interface RendererApi {
   testKey(provider: KeyProvider): Promise<TestResult>;
   startSession(): Promise<{ ok: boolean; message: string }>;
   stopSession(): Promise<void>;
-  /** utterance: 화면이 쉼에서 끊은 '말 한 덩이' 번호 (Live 모드에서 같은 말의 소리와 구간을 잇는다) */
-  sendSegment(channel: Channel, pcm16k: Float32Array, utterance?: number): void;
+  sendSegment(channel: Channel, pcm16k: Float32Array, info?: SegmentInfo): void;
+  /** 말하는 중 (약 1초마다): 연결을 미리 열어 둘 때 쓴다 */
+  noteSpeaking(channel: Channel): void;
   /** Live 모드: 말하는 동안의 소리 (약 0.1초씩) */
   sendAudio(channel: Channel, utterance: number, pcm16k: Float32Array): void;
   /** Live 모드: 말 한 덩이가 끝남 */

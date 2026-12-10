@@ -105,6 +105,13 @@ function addCaption(c: CaptionData): void {
   if (nearBottom) window.scrollTo({ top: document.body.scrollHeight, behavior: index >= 0 ? 'auto' : 'smooth' });
 }
 
+function removeCaption(id: string): void {
+  const index = captions.findIndex((x) => x.id === id);
+  if (index < 0) return;
+  captions.splice(index, 1);
+  renderAll();
+}
+
 select.addEventListener('change', () => { save('language', select.value); renderAll(); });
 showKorean.addEventListener('change', () => { save('showKorean', showKorean.checked ? '1' : '0'); renderAll(); });
 $('smaller').addEventListener('click', () => resize(-4));
@@ -131,3 +138,5 @@ events.addEventListener('config', (e) => {
   renderAll();
 });
 events.addEventListener('caption', (e) => addCaption(JSON.parse((e as MessageEvent<string>).data) as CaptionData));
+// 받는 중에 보여줬지만 잡음으로 판단된 자막
+events.addEventListener('remove', (e) => removeCaption((JSON.parse((e as MessageEvent<string>).data) as { id: string }).id));

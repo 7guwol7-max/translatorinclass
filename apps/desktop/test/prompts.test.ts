@@ -7,7 +7,10 @@ import {
   parseSegmentResult,
   parseTranslations,
   pickRecommendedGeminiModel,
+  parsePartialSegment,
   scriptMismatch,
+  SEGMENT_RESPONSE_SCHEMA,
+  GEMINI_SYSTEM_INSTRUCTION,
   pickQualityGeminiModel,
   isLiteModel,
   speakerFor,
@@ -80,6 +83,16 @@ describe('parseSegmentResult', () => {
     expect(parseSegmentResult('{"lang":"","transcript":"","translations":[]}').transcript).toBe('');
     expect(parseSegmentResult('not json').transcript).toBe('');
     expect(parseSegmentResult(undefined).transcript).toBe('');
+  });
+
+  it('가까이서 또렷하게 말했는지(clear)를 맨 앞에서 받아 읽는다 (받는 중에도)', () => {
+    expect(SEGMENT_RESPONSE_SCHEMA.propertyOrdering[0]).toBe('clear');
+    expect(SEGMENT_RESPONSE_SCHEMA.required).toContain('clear');
+    expect(GEMINI_SYSTEM_INSTRUCTION).toContain('Decide clear first');
+    expect(parseSegmentResult('{"clear":false,"lang":"ko","transcript":"여러분","translations":[]}').clear).toBe(false);
+    expect(parseSegmentResult('{"clear":true,"lang":"ko","transcript":"여러분","translations":[]}').clear).toBe(true);
+    expect(parseSegmentResult('{"lang":"ko","transcript":"여러분","translations":[]}')).not.toHaveProperty('clear');
+    expect(parsePartialSegment('{"clear":false,"lang":"ko","transcript":"여러분, 오늘').clear).toBe(false);
   });
 });
 

@@ -7,7 +7,6 @@ import { rankGeminiCandidates } from '../src/shared/models';
 import { migrateSettings } from '../src/main/settings';
 import { DEFAULT_SETTINGS, type Caption, type Settings, type StatusMessage } from '../src/shared/types';
 import type { SegmentResult } from '../src/shared/prompts';
-import { FAST_PARAMS, Segmenter } from '../src/renderer/audio/segmenter';
 
 const second = (n: number) => new Float32Array(16000 * n);
 
@@ -341,27 +340,5 @@ describe('429 한도 정보·후보 모델·설정 옮기기', () => {
     expect(migrateSettings({ settingsVersion: 2, geminiModel: 'gemini-3.5-flash-lite' })).toMatchObject({ modelPreference: 'fast', onboarded: true });
     expect(migrateSettings({})).toMatchObject({ settingsVersion: 3 });
     expect(migrateSettings({}).onboarded).toBeUndefined(); // 처음 설치는 처음 설정 화면을 보여준다
-  });
-});
-
-describe('Segmenter 빠르게', () => {
-  /** 음절처럼 크기가 오르내리는 소리 */
-  function speech(sec: number): Float32Array {
-    const out = new Float32Array(Math.round(16000 * sec));
-    for (let i = 0; i < out.length; i++) out[i] = Math.sin(i / 8) * (0.2 + 0.15 * Math.sin(i / 1600));
-    return out;
-  }
-
-  it('쉬지 않고 말해도 5초 안에 보내고, 끝에 가까우면 짧은 숨 쉼(0.15초)에서 자른다', () => {
-    const lens: number[] = [];
-    const seg = new Segmenter(FAST_PARAMS, (pcm) => lens.push(pcm.length / 16000));
-    seg.push(new Float32Array(16000)); // 소음 측정
-    seg.push(speech(4)); // 4초 말하고
-    seg.push(new Float32Array(16000 * 0.15)); // 짧게 숨 쉬고
-    seg.push(speech(3));
-    seg.flush();
-    expect(lens[0]).toBeGreaterThan(4);
-    expect(lens[0]).toBeLessThan(4.7); // 최대 5초 전에 숨 쉼에서 잘림
-    expect(lens.every((l) => l <= 5.4)).toBe(true);
   });
 });

@@ -49,10 +49,12 @@ describe('속도 설정', () => {
     expect(NORMAL_PARAMS.maxSegmentSec).toBeLessThan(SAVING_PARAMS.maxSegmentSec);
   });
 
-  it('한도가 빠듯하면 속도 설정과 상관없이 절약', () => {
+  it('한도가 빠듯하면 한 단계만 느리게 (빠르게 → 보통 → 절약), 다 쓰면 절약', () => {
     expect(paramsFor('fast', 'normal')).toBe(FAST_PARAMS);
     expect(paramsFor('balanced', 'normal')).toBe(NORMAL_PARAMS);
-    expect(paramsFor('fast', 'saving')).toBe(SAVING_PARAMS);
+    expect(paramsFor('fast', 'saving')).toBe(NORMAL_PARAMS);
+    expect(paramsFor('balanced', 'saving')).toBe(SAVING_PARAMS);
+    expect(paramsFor('saving', 'saving')).toBe(SAVING_PARAMS);
     expect(paramsFor('fast', 'exhausted')).toBe(SAVING_PARAMS);
   });
 });
@@ -88,5 +90,20 @@ describe('설정', () => {
     expect(s.overlayWidthPct).toBe(100);
     expect(s.overlayHeight).toBe(100);
     expect(sanitizeSettings({ overlayAnchor: null }).overlayAnchor).toBeNull();
+  });
+
+  it('마이크 감도와 마이크별 목소리 크기를 검증한다', () => {
+    expect(sanitizeSettings({}).micSensitivity).toBe('normal');
+    expect(sanitizeSettings({ micSensitivity: 'loud' as never }).micSensitivity).toBe('normal');
+    expect(sanitizeSettings({ micSensitivity: 'high' }).micSensitivity).toBe('high');
+    const levels: Record<string, unknown> = { default: -22.34, usb: 5, bad: 'x', nan: Number.NaN, low: -200 };
+    for (let i = 0; i < 12; i++) levels[`mic${i}`] = -30;
+    const s = sanitizeSettings({ micVoiceLevels: levels as Record<string, number> });
+    expect(Object.keys(s.micVoiceLevels)).toHaveLength(10); // 최근 10개까지
+    expect(s.micVoiceLevels.mic11).toBe(-30);
+    expect(s.micVoiceLevels.default).toBeUndefined();
+    const t = sanitizeSettings({ micVoiceLevels: { default: -22.34, usb: 5, bad: 'x' as never, low: -200 } });
+    expect(t.micVoiceLevels).toEqual({ default: -22.3, usb: 0, low: -90 });
+    expect(sanitizeSettings({ micVoiceLevels: [] as never }).micVoiceLevels).toEqual({});
   });
 });

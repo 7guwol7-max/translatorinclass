@@ -17,7 +17,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { promises as fs, readFileSync } from 'node:fs';
-import type { Caption, Channel, DisplayInfo, KeyProvider, OverlayAnchor, OverlayPlacement, Settings, StatusMessage, StudentLinkStatus, TestResult } from '../shared/types';
+import type { Caption, Channel, DisplayInfo, KeyProvider, OverlayAnchor, OverlayPlacement, SegmentInfo, Settings, StatusMessage, StudentLinkStatus, TestResult } from '../shared/types';
 import { pickRecommendedGeminiModel } from '../shared/prompts';
 import { SettingsStore } from './settings';
 import { KeyStore, looksLikeKey } from './keystore';
@@ -572,6 +572,15 @@ function isUtterance(v: unknown): v is number {
   return typeof v === 'number' && Number.isSafeInteger(v) && v > 0;
 }
 
+/** 화면이 보낸 구간 정보 (형식이 다르면 null) */
+function segmentInfo(v: unknown): SegmentInfo | null {
+  if (typeof v !== 'object' || v === null) return null;
+  const { utterance, speechSec, endedAgoMs, doubtful } = v as Record<string, unknown>;
+  if (!isUtterance(utterance)) return null;
+  const num = (x: unknown, max: number) => (typeof x === 'number' && Number.isFinite(x) ? Math.min(max, Math.max(0, x)) : 0);
+  return { utterance, speechSec: num(speechSec, 120), endedAgoMs: num(endedAgoMs, 10_000), doubtful: doubtful === true };
+}
+
 function isProvider(v: unknown): v is KeyProvider {
   return v === 'gemini' || v === 'claude' || v === 'aihub';
 }
@@ -789,12 +798,18 @@ function registerIpc(): void {
     sendAll('settings', next);
   });
 
-  ipcMain.on('audio:segment', (event, channel: unknown, pcm: unknown, utterance: unknown) => {
+  ipcMain.on('audio:segment', (event, channel: unknown, pcm: unknown, info: unknown) => {
     if (!fromApp(event) || !listening || !isChannel(channel)) return;
     if (!(pcm instanceof Float32Array) || pcm.length === 0 || pcm.length > MAX_SEGMENT_SAMPLES) return;
+    const meta = segmentInfo(info);
     // Live 모드: Live 가 그 말에 답하지 않을 때만 기존 방식으로 처리하도록 맡긴다
-    if (settings.get().liveMode && isUtterance(utterance)) live.segment(channel, utterance, pcm);
-    else pipeline.enqueue(channel, pcm);
+    if (settings.get().liveMode && meta) live.segment(channel, meta.utterance, pcm);
+    else pipeline.enqueue(channel, pcm, undefined, meta ?? {});
+  });
+  // 말하는 중: 연결을 미리 열어 둔다 (Live 모드는 연결이 늘 열려 있어 필요 없다)
+  ipcMain.on('audio:speaking', (event, channel: unknown) => {
+    if (!fromApp(event) || !listening || !isChannel(channel) || settings.get().liveMode) return;
+    pipeline.speaking();
   });
   ipcMain.on('audio:stream', (event, channel: unknown, utterance: unknown, pcm: unknown) => {
     if (!fromApp(event) || !listening || !isChannel(channel) || !isUtterance(utterance)) return;
@@ -843,6 +858,10 @@ function createPipeline(): void {
       live.stop();
       status('error', message);
       control?.webContents.send('session:stopped', message);
+    },
+    warmUp: (model) => {
+      const key = keys.peek('gemini');
+      if (key) void geminiClient(key).warmUp(model);
     },
   });
   live = new LiveEngine({

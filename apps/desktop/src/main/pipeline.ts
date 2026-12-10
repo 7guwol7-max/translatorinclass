@@ -4,9 +4,11 @@
 //   먼저 온 답을 쓴다 (무료 등급은 같은 모델도 요청마다 1~13초까지 들쭉날쭉함).
 // - 한 모델이 분당/일일 한도에 걸리거나 오류가 나면 다른 모델로 바로 이어간다.
 // - 모든 모델이 바쁜 동안 쌓인 같은 채널 구간은 하나로 합쳐 요청 수를 줄인다.
+// - 잡음에서 모델이 지어낸 글(군말·영상 끝인사·소리 길이에 비해 너무 긴 글)은 자막으로 내지 않고, 이미 보여준 것은 지운다.
 
 import type { Caption, Channel, QuotaPressure, QuotaStatus, Settings, StatusMessage } from '../shared/types';
 import { buildSegmentPrompt, contextLine, scriptMismatch, speakerFor, translationTargets, type SegmentResult } from '../shared/prompts';
+import { holdPartial, noiseReason, stripSoundTags } from '../shared/filters';
 import { concatWithGap, durationSec, encodeWav } from '../shared/wav';
 import { ProviderError } from './providers/errors';
 import { nextPacificMidnight, type QuotaTracker } from './quota';
@@ -40,6 +42,10 @@ const MAX_ATTEMPTS = 3;
 /** '한 번 더 보내기'는 최근 3분 동안 보낸 요청의 이 비율까지만 (무료 한도를 너무 빨리 쓰지 않게) */
 const HEDGE_BUDGET = 0.25;
 const HEDGE_WINDOW_MS = 180_000;
+/** 연결이 이만큼 쉬었으면 말하는 동안 미리 열어 둔다 (Node 는 4초 쉰 연결을 닫음) */
+const WARM_IDLE_MS = 3_000;
+/** 말 끝에서 구간이 나오기까지 기다린 시간으로 믿을 최대값 */
+const MAX_ENDED_AGO_MS = 5_000;
 
 /** 자막 자리 (Live 모드가 먼저 보여준 자막을 기존 방식 결과로 바꿔 쓸 때) */
 export interface CaptionSlot {
@@ -48,6 +54,16 @@ export interface CaptionSlot {
   ts: number;
   /** 말이 끝난 시각 (자막 지연 계산 기준) */
   endedAt?: number;
+}
+
+/** 화면이 구간과 함께 보내는 정보 */
+export interface SegmentMeta {
+  /** 말소리로 들린 길이 (초). 없으면 구간 전체 길이 */
+  speechSec?: number;
+  /** 말이 끝난 뒤 구간이 나오기까지 기다린 시간 (ms) — 자막 지연을 실제 말 끝부터 잰다 */
+  endedAgoMs?: number;
+  /** 교사 목소리를 아직 모르거나 그보다 한참 작은 소리: 모델이 '또렷한 말 없음'(clear=false)이라 하면 버린다 */
+  doubtful?: boolean;
 }
 
 export interface PipelineDeps {
@@ -68,6 +84,8 @@ export interface PipelineDeps {
   onQuota(status: QuotaStatus): void;
   /** 키 오류처럼 계속할 수 없는 문제 */
   onFatal(message: string): void;
+  /** 연결(TLS)을 미리 열어 둔다 (무료 요청 수에 잡히지 않는 가벼운 요청) */
+  warmUp?(model: string): void;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -81,11 +99,16 @@ interface OpenSentence {
   translations: Record<string, string>;
   parts: number;
   endedAt: number;
+  latencyMs: number;
 }
 
 interface QueueItem {
   channel: Channel;
   pcm: Float32Array;
+  /** 말소리로 들린 길이 (초) — 받아쓰기가 소리에 비해 너무 긴지 볼 때 쓴다 */
+  speechSec: number;
+  /** 멀리서 들린 소리일 수 있는 구간 (SegmentMeta.doubtful). 묶으면 모두 그럴 때만 */
+  doubtful: boolean;
   retried: boolean;
   /** 이 모델에서 실패해 다시 보내는 중이면 다른 모델을 먼저 쓴다 */
   avoid?: string;
@@ -98,7 +121,7 @@ export class Pipeline {
   private queue: QueueItem[] = [];
   private inFlight = 0;
   private timer: unknown = null;
-  private context: { id: string; line: string }[] = [];
+  private context: { id: string; line: string; transcript: string }[] = [];
   /** 중간에서 끊긴 마지막 교사 문장 (다음 구간이 이어받음) */
   private open: OpenSentence | null = null;
   private exhaustedNotified = false;
@@ -110,6 +133,8 @@ export class Pipeline {
   private latencies: number[] = [];
   /** 최근에 '한 번 더 보내기'를 한 시각 */
   private hedgeTimes: number[] = [];
+  /** 마지막으로 요청을 보내거나 받은 시각 (연결 미리 열기 판단용) */
+  private lastNetAt = 0;
   private readonly now: () => number;
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
@@ -120,9 +145,11 @@ export class Pipeline {
     this.clearTimer = deps.clearTimer ?? ((h) => clearTimeout(h as ReturnType<typeof setTimeout>));
   }
 
-  enqueue(channel: Channel, pcm: Float32Array, slot?: CaptionSlot): void {
+  enqueue(channel: Channel, pcm: Float32Array, slot?: CaptionSlot, meta: SegmentMeta = {}): void {
     if (pcm.length === 0) return;
-    this.queue.push({ channel, pcm, retried: false, enqueuedAt: slot?.endedAt ?? this.now(), slot });
+    const endedAgo = Math.min(MAX_ENDED_AGO_MS, Math.max(0, meta.endedAgoMs ?? 0));
+    const speechSec = meta.speechSec !== undefined && meta.speechSec > 0 ? Math.min(meta.speechSec, durationSec(pcm)) : durationSec(pcm);
+    this.queue.push({ channel, pcm, speechSec, doubtful: meta.doubtful === true, retried: false, enqueuedAt: slot?.endedAt ?? this.now() - endedAgo, slot });
     let total = this.queue.reduce((n, q) => n + durationSec(q.pcm), 0);
     let dropped = 0;
     while (total > MAX_QUEUE_SEC && this.queue.length > 1) {
@@ -132,6 +159,17 @@ export class Pipeline {
     if (dropped > 0) this.status('warn', `처리가 밀려 오래된 발화 ${dropped}개를 건너뛰었습니다`);
     this.publishQuota();
     void this.pump();
+  }
+
+  /** 교사가 말하는 중: 연결이 오래 쉬었으면 미리 열어, 말이 끝났을 때 연결을 새로 맺는 시간을 없앤다 */
+  speaking(): void {
+    if (!this.deps.warmUp || this.inFlight > 0) return;
+    const now = this.now();
+    if (now - this.lastNetAt < WARM_IDLE_MS) return;
+    const model = this.deps.pool.best();
+    if (!model) return;
+    this.lastNetAt = now;
+    this.deps.warmUp(model);
   }
 
   /** 수업을 끝낼 때: 남은 대기열을 비운다 */
@@ -182,9 +220,8 @@ export class Pipeline {
     const used = models.reduce((n, m) => n + quota.used(m), 0);
     const limit = models.reduce((n, m) => n + quota.limits(m).daily, 0);
     const remaining = models.reduce((n, m) => n + quota.remaining(m), 0);
-    let pressure: QuotaPressure = quota.pressure(models);
-    // 대기열이 밀리면 구간을 길게 묶어 요청 수를 줄인다
-    if (pressure === 'normal' && this.queue.length >= 3) pressure = 'saving';
+    // 대기열이 밀려도 구간 길이는 바꾸지 않는다 (밀린 구간은 보낼 때 하나로 합친다). 길게 끊으면 지연만 늘어난다
+    const pressure: QuotaPressure = quota.pressure(models);
     const anyReady = models.some((m) => pool.isReady(m));
     const latency = this.latencies.length ? Math.round(this.latencies.reduce((a, b) => a + b, 0) / this.latencies.length) : null;
     return {
@@ -243,7 +280,11 @@ export class Pipeline {
         const wait = at === null ? 1_000 : Math.max(50, at - this.now());
         if (wait > 5_000 && this.now() - this.waitNotifiedAt > 30_000) {
           this.waitNotifiedAt = this.now();
-          this.status('warn', `모든 모델이 분당 요청 한도에 걸려 ${Math.ceil(wait / 1000)}초 기다렸다 이어서 처리합니다`);
+          const sec = Math.ceil(wait / 1000);
+          // 서버가 붐벼(503) 쉬는 중인데 '한도'라고 하면 무료 한도를 다 쓴 줄 안다
+          this.status('warn', pool.waitingOnErrors()
+            ? `Gemini 에 잠시 연결되지 않아 ${sec}초 뒤 다시 시도합니다`
+            : `모든 모델이 분당 요청 한도에 걸려 ${sec}초 기다렸다 이어서 처리합니다`);
         }
         this.schedule(wait);
         return;
@@ -253,6 +294,7 @@ export class Pipeline {
       this.inFlight++;
       this.deps.quota.noteSent(model);
       this.requestTimes.push(this.now());
+      this.lastNetAt = this.now();
       this.publishQuota();
       void this.run(model, batch);
     }
@@ -267,6 +309,7 @@ export class Pipeline {
       this.handleError(model, batch, error);
     } finally {
       this.inFlight--;
+      this.lastNetAt = this.now();
       this.publishQuota();
       if (this.queue.length > 0) void this.pump();
     }
@@ -294,10 +337,24 @@ export class Pipeline {
     const ownTs = batch.slot?.ts ?? startedAt;
     /** 이어받은 경우 앞 자막 자리에 문장 전체를 다시 쓴다 */
     const target = (r: SegmentResult) => (open && speakerFor(batch.channel, r.lang) === 'teacher' ? open : null);
+    const keep = (r: SegmentResult) => {
+      const targets = translationTargets(speakerFor(batch.channel, r.lang), r.lang || 'ko', s.studentLanguages);
+      const out: Record<string, string> = {};
+      for (const t of targets) if (r.translations[t]) out[t] = r.translations[t];
+      return out;
+    };
+    /** 화면에 보여준 자리 (잡음으로 판단되면 지우거나 앞 문장으로 되돌린다) */
+    let shownOwn = false;
+    let shownJoined = false;
+    /** 번역이 처음 화면에 나온 시각 (자막 지연 = 말 끝 → 학생이 번역을 보기 시작한 때) */
+    let translatedAt = 0;
     const emit = (r: SegmentResult, translations: Record<string, string>, final: boolean) => {
       const speaker = speakerFor(batch.channel, r.lang);
       const lang = r.lang || (speaker === 'teacher' ? 'ko' : '');
       const joined = target(r);
+      if (joined) shownJoined = true;
+      else shownOwn = true;
+      if (!translatedAt && (final || Object.values(keep(r)).some(Boolean))) translatedAt = this.now();
       this.deps.onCaption({
         id: joined ? joined.id : ownId,
         seq: joined ? joined.seq : seq,
@@ -310,11 +367,20 @@ export class Pipeline {
         final,
       });
     };
-    const keep = (r: SegmentResult) => {
-      const targets = translationTargets(speakerFor(batch.channel, r.lang), r.lang || 'ko', s.studentLanguages);
-      const out: Record<string, string> = {};
-      for (const t of targets) if (r.translations[t]) out[t] = r.translations[t];
-      return out;
+    /** 보여준 자막을 거둔다: 새 자리는 지우고, 이어받던 앞 문장은 원래대로 되돌린다 */
+    const retract = (r: SegmentResult, keepJoined: boolean) => {
+      if (shownOwn) {
+        this.deps.onCaption({
+          id: ownId, seq, ts: ownTs, speaker: speakerFor(batch.channel, r.lang), lang: r.lang, transcript: '', translations: {},
+          latencyMs: this.now() - startedAt, final: true, removed: true,
+        });
+      }
+      if (open && shownJoined && !keepJoined) {
+        this.deps.onCaption({
+          id: open.id, seq: open.seq, ts: open.ts, speaker: 'teacher', lang: 'ko', transcript: open.transcript,
+          translations: open.translations, latencyMs: open.latencyMs, final: true,
+        });
+      }
     };
     /** 받는 중에는 문장 전체 번역이 앞 번역만큼 나오기 전까지 앞 번역을 그대로 보여준다 (깜빡임 방지) */
     const partialTranslations = (r: SegmentResult) => {
@@ -330,9 +396,14 @@ export class Pipeline {
     let lastPartial: SegmentResult | null = null;
     let lastShownAt = 0;
     let lastShownKey = '';
-    const onPartial = (p: SegmentResult) => {
-      if (batch.channel === 'auto' && !p.lang) return; // 누가 말했는지 알기 전에는 기다린다
-      lastPartial = p;
+    const onPartial = (raw: SegmentResult) => {
+      if (batch.channel === 'auto' && !raw.lang) return; // 누가 말했는지 알기 전에는 기다린다
+      lastPartial = raw;
+      // 군말·소리 표시뿐이거나 영상 끝인사로 이어질 수 있는 글은 확정될 때까지 보여주지 않는다
+      if (holdPartial(raw.transcript, batch.speechSec)) return;
+      // 멀리서 들린 소리일 수 있는데 모델도 또렷한 말이 아니라고 하면 보여주지 않는다
+      if (batch.doubtful && raw.clear === false) return;
+      const p = cleanResult(raw);
       const key = p.transcript + JSON.stringify(p.translations);
       const now = this.now();
       if (key === lastShownKey || now - lastShownAt < PARTIAL_INTERVAL_MS) return;
@@ -342,23 +413,26 @@ export class Pipeline {
     };
 
     const wav = encodeWav(batch.pcm);
-    let result = await this.race(model, wav, prompt, onPartial);
-    if (!result.transcript && lastPartial) result = lastPartial;
-    // 언어를 잘못 붙였으면(예: 베트남어 문장을 ko 로) 화자를 정해 한 번 더 물어 필요한 번역을 받는다
-    const fix = batch.channel === 'auto' && translator === null ? scriptMismatch(result.lang, result.transcript) : null;
+    let result = cleanResult(await this.race(model, wav, prompt, onPartial));
+    if (!result.transcript && lastPartial) result = cleanResult(lastPartial);
+    let noise = this.noise(result, batch);
+    // 언어를 잘못 붙였으면(예: 베트남어 문장을 ko 로) 화자를 정해 한 번 더 물어 필요한 번역을 받는다 (잡음이면 묻지 않는다)
+    const fix = !noise && batch.channel === 'auto' && translator === null ? scriptMismatch(result.lang, result.transcript) : null;
     if (fix) {
       const again = buildSegmentPrompt({ channel: fix, studentLanguages: s.studentLanguages, translate: true, glossary: s.glossary, context, continuation: fix === 'teacher' ? open?.transcript : undefined });
       const model2 = this.deps.pool.pick() ?? model;
       this.deps.quota.noteSent(model2);
       try {
-        const r2 = await this.race(model2, wav, again, () => undefined);
+        const r2 = cleanResult(await this.race(model2, wav, again, () => undefined));
         if (r2.transcript) result = { ...r2, lang: r2.lang || (fix === 'teacher' ? 'ko' : result.lang) };
       } catch {
         // 다시 묻기에 실패하면 처음 답을 그대로 쓴다
       }
       if (fix === 'student' && result.lang === 'ko') result = { ...result, lang: '' };
+      noise = this.noise(result, batch);
     }
-    if (!result.transcript) {
+    if (noise) {
+      retract(result, false);
       if (open) this.open = open; // 말소리가 없었으면 다음 구간이 이어받을 수 있게 되돌린다
       return;
     }
@@ -367,6 +441,15 @@ export class Pipeline {
     const lang = result.lang || (speaker === 'teacher' ? 'ko' : '');
     const joined = target(result);
     const fullTranscript = joined ? `${joined.transcript} ${result.transcript}` : result.transcript;
+    // 받는 중에 보여준 자리와 최종 자리가 다르면 (말한 사람 판단이 바뀐 경우) 앞서 보여준 쪽을 거둔다
+    if (joined) {
+      if (shownOwn) retract(result, true);
+    } else if (shownJoined) {
+      const own = shownOwn;
+      shownOwn = false;
+      retract(result, false);
+      shownOwn = own;
+    }
 
     let translations = keep(result);
     if (translator) {
@@ -386,15 +469,24 @@ export class Pipeline {
       }
     }
     emit(result, translations, true);
-    this.noteLatency(this.now() - startedAt);
+    const latencyMs = this.now() - startedAt;
+    this.noteLatency((translatedAt || this.now()) - startedAt);
 
     const id = joined ? joined.id : ownId;
-    this.remember(id, contextLine(fullTranscript, translations, s.overlayLanguages.length ? s.overlayLanguages : s.studentLanguages));
+    this.remember(id, fullTranscript, contextLine(fullTranscript, translations, s.overlayLanguages.length ? s.overlayLanguages : s.studentLanguages));
     // 교사 문장이 아직 안 끝났으면 다음 구간이 이어받는다 (너무 길어지면 끊는다)
     const parts = (joined?.parts ?? 0) + 1;
     if (speaker === 'teacher' && result.complete === false && parts < MAX_JOINED_PARTS) {
-      this.open = { id, seq: joined ? joined.seq : seq, ts: joined ? joined.ts : ownTs, transcript: fullTranscript, translations, parts, endedAt: this.now() };
+      this.open = { id, seq: joined ? joined.seq : seq, ts: joined ? joined.ts : ownTs, transcript: fullTranscript, translations, parts, endedAt: this.now(), latencyMs };
     }
+  }
+
+  /** 자막으로 내면 안 되는 받아쓰기인지 (없음·군말·영상 끝인사·소리에 비해 너무 김·앞 문장 되풀이) */
+  private noise(r: SegmentResult, batch: QueueItem): string | null {
+    if (!r.transcript) return 'empty';
+    // 확실하지 않은 구간(멀리서 들린 소리일 수 있음)인데 모델도 가까이서 또렷하게 말한 사람이 없다고 하면 지어낸 글로 본다
+    if (batch.doubtful && r.clear === false) return 'unclear';
+    return noiseReason({ transcript: r.transcript, speechSec: batch.speechSec, recent: this.context.map((c) => c.transcript) });
   }
 
   /**
@@ -526,10 +618,10 @@ export class Pipeline {
   }
 
   /** 문맥 기록 (이어받아 다시 쓴 문장은 같은 자리를 바꾼다) */
-  private remember(id: string, line: string): void {
+  private remember(id: string, transcript: string, line: string): void {
     const i = this.context.findIndex((c) => c.id === id);
-    if (i >= 0) this.context[i] = { id, line };
-    else this.context.push({ id, line });
+    if (i >= 0) this.context[i] = { id, line, transcript };
+    else this.context.push({ id, line, transcript });
     while (this.context.length > CONTEXT_SENTENCES) this.context.shift();
   }
 
@@ -598,6 +690,8 @@ export class Pipeline {
     const slot = this.queue[0].slot;
     const parts: Float32Array[] = [];
     let total = 0;
+    let speechSec = 0;
+    let doubtful = true;
     let retried = false;
     const avoid = this.queue[0].avoid;
     const enqueuedAt = this.queue[0].enqueuedAt;
@@ -607,10 +701,22 @@ export class Pipeline {
       if (item.channel !== channel || (parts.length > 0 && (total + d > MAX_BATCH_SEC || slot || item.slot))) break;
       parts.push(item.pcm);
       total += d;
+      speechSec += item.speechSec;
+      doubtful &&= item.doubtful;
       retried ||= item.retried;
       taken++;
     }
     this.queue = this.queue.slice(taken);
-    return { channel, pcm: concatWithGap(parts), retried, avoid, enqueuedAt, slot };
+    return { channel, pcm: concatWithGap(parts), speechSec, doubtful, retried, avoid, enqueuedAt, slot };
   }
+}
+
+/** 소리 표시([음악] (웃음) ♪)를 받아쓰기와 번역에서 지운다 */
+function cleanResult(r: SegmentResult): SegmentResult {
+  const translations: Record<string, string> = {};
+  for (const [l, t] of Object.entries(r.translations)) {
+    const clean = stripSoundTags(t);
+    if (clean) translations[l] = clean;
+  }
+  return { ...r, transcript: stripSoundTags(r.transcript), translations };
 }
