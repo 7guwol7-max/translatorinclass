@@ -5,8 +5,9 @@
 // - 영상 끝인사·자막 제작 문구: "시청해 주셔서 감사합니다", "Субтитры сделал…", "字幕由…"
 // - 소리 길이에 비해 너무 긴 글 (같은 말을 되풀이하는 등)
 // - 바로 앞 문장을 그대로 되풀이한 글 (문맥으로 준 문장을 다시 받아씀)
+// - 모델 고장으로 나온 글: 같은 글자 한두 개만 되풀이 ("ʆʆʆʆ ʆʆʆʆʆʆ"), 되풀이 표시 〃 ("〃〃포도당을 만들어요.") — 둘 다 실제로 교사 문장에서 나온 적이 있다
 
-export type NoiseReason = 'empty' | 'filler' | 'boilerplate' | 'too-long' | 'echo';
+export type NoiseReason = 'empty' | 'filler' | 'boilerplate' | 'too-long' | 'echo' | 'glitch';
 
 /** 소리 표시로 보는 괄호 안 글 최대 길이 */
 const MAX_TAG_CHARS = 24;
@@ -108,6 +109,14 @@ const WEAK = [
 const SIGN_OFF = /(?:mbc|kbs|sbs|jtbc|ytn|obs|tbs|mbn|연합)뉴스[가-힣]{2,5}(?:기자)?입니다/u;
 /** 이보다 짧은 글에 STRONG 문구가 있으면 지어낸 글 */
 const STRONG_MAX_CHARS = 60;
+/** 글자가 이만큼 넘게 있는데 서로 다른 글자가 GLITCH_MAX_DISTINCT 개 이하면 고장으로 본다 */
+const GLITCH_MIN_LETTERS = 8;
+const GLITCH_MAX_DISTINCT = 2;
+/**
+ * 말에는 없는 되풀이 표시(〃). 끊긴 문장을 이어받는 요청에서 모델이 앞부분을 "〃〃" 로 적고
+ * 문장 전체 번역을 알아볼 수 없는 러시아어로 낸 적이 있다 (실제 Gemini 점검)
+ */
+const DITTO_MARK = /\u3003/u;
 
 export function isBoilerplate(text: string): boolean {
   const all = normalizeText(stripSoundTags(text));
@@ -123,6 +132,21 @@ export function isBoilerplate(text: string): boolean {
 function boilerplatePrefix(text: string): boolean {
   const t = normalizeText(text);
   return t.length >= 2 && [...STRONG, ...WEAK].some((p) => p.startsWith(t));
+}
+
+function letters(text: string): string[] {
+  return [...text.normalize('NFC')].filter((ch) => /\p{L}/u.test(ch));
+}
+
+/**
+ * 모델 고장으로 나온 글인지: 같은 글자 한두 개만 되풀이 (예: "ʆʆʆʆ ʆʆʆʆʆʆ ʆʆʆʆʆ"), 또는 되풀이 표시 〃 가 있음.
+ * 소리는 멀쩡한데 모델이 잘못 낸 것이라 버리지 않고 다른 모델로 다시 받는다. 웃음·군말("하하하하", "ㅋㅋㅋ")은 군말로 따로 거른다
+ */
+export function isGlitch(text: string): boolean {
+  const clean = stripSoundTags(text);
+  if (DITTO_MARK.test(clean)) return true;
+  const all = letters(clean);
+  return all.length >= GLITCH_MIN_LETTERS && new Set(all).size <= GLITCH_MAX_DISTINCT && !isFillerOnly(clean);
 }
 
 /** 소리 길이(초)에 비해 글이 너무 긴지 */
@@ -144,6 +168,7 @@ export function noiseReason(input: TranscriptCheck): NoiseReason | null {
   if (!normalizeText(text)) return 'empty';
   if (isFillerOnly(text)) return 'filler';
   if (isBoilerplate(text)) return 'boilerplate';
+  if (isGlitch(text)) return 'glitch';
   if (tooLongFor(text, input.speechSec)) return 'too-long';
   const norm = normalizeText(text);
   const repeated = (input.recent ?? []).some((r) => normalizeText(r) === norm);
@@ -151,9 +176,11 @@ export function noiseReason(input: TranscriptCheck): NoiseReason | null {
   return null;
 }
 
-/** 받는 중 자막을 아직 보여주지 않을지 (군말·소리 표시뿐이거나, 끝인사 문구로 이어질 수 있거나, 이미 너무 길면) */
+/** 받는 중 자막을 아직 보여주지 않을지 (군말·소리 표시뿐이거나, 끝인사 문구로 이어질 수 있거나, 이미 너무 길거나, 한 글자만 되풀이하면) */
 export function holdPartial(text: string, speechSec: number): boolean {
   const clean = stripSoundTags(text);
   if (!normalizeText(clean)) return true;
-  return isFillerOnly(clean) || isBoilerplate(clean) || boilerplatePrefix(clean) || tooLongFor(clean, speechSec);
+  const all = letters(clean);
+  const oneLetter = all.length >= 3 && new Set(all).size === 1;
+  return isFillerOnly(clean) || isBoilerplate(clean) || boilerplatePrefix(clean) || tooLongFor(clean, speechSec) || oneLetter;
 }

@@ -144,6 +144,11 @@ export interface SegmentResult {
   complete?: boolean;
   /** 모델 판단: 마이크 가까이서 또렷하게 말한 사람이 있는지 (없으면 모름) */
   clear?: boolean;
+  /**
+   * 같은 언어 번역을 또 쓰기 시작했다: 모델이 번역을 끝없이 되풀이하는 고장 (실제로 30초 동안 이어진 적이 있다).
+   * 받는 중이면 그 요청을 끊고 다른 모델로 다시 보낸다. 번역은 언어마다 처음 것만 쓴다.
+   */
+  looping?: boolean;
 }
 
 /** 모델 응답(JSON 문자열)을 검증·정리한다. 말소리가 없으면 transcript 가 빈 문자열 */
@@ -175,19 +180,28 @@ function normalizeSegment(data: unknown): SegmentResult {
   const transcript = typeof obj.transcript === 'string' ? obj.transcript.trim() : '';
   const lang = typeof obj.lang === 'string' ? normalizeLanguageCode(obj.lang) : '';
   const translations: Record<string, string> = {};
+  let looping = false;
   if (Array.isArray(obj.translations)) {
+    const seen = new Set<string>();
     for (const item of obj.translations) {
       if (!item || typeof item !== 'object') continue;
       const t = item as Record<string, unknown>;
+      // 받는 중에는 text 가 나오기 전까지 언어 코드가 덜 왔을 수 있다 ("r" → ru 로 읽힘)
       if (typeof t.lang !== 'string' || typeof t.text !== 'string') continue;
       const code = normalizeLanguageCode(t.lang);
+      if (!code) continue;
+      if (seen.has(code)) {
+        looping = true;
+        continue;
+      }
+      seen.add(code);
       const value = t.text.trim();
-      if (code && value && code !== lang) translations[code] = value;
+      if (value && code !== lang) translations[code] = value;
     }
   }
   if (!transcript) return empty;
   const clear = typeof obj.clear === 'boolean' ? { clear: obj.clear } : {};
-  return { lang, transcript, translations, complete: obj.complete !== false, ...clear };
+  return { lang, transcript, translations, complete: obj.complete !== false, ...clear, ...(looping ? { looping } : {}) };
 }
 
 function stripCodeFence(text: string): string {

@@ -262,6 +262,38 @@ describe('Segmenter', () => {
     expect(known.segments.map((s) => s.info.doubtful)).toEqual([false]);
   });
 
+  it('교사가 한동안 또렷하게 말하지 않을 때 들린 작은 말소리는 보내지 않는다 (또렷한 말 바로 뒤에 작게 한 말은 보낸다)', () => {
+    const soft = (sec: number) => speech(sec, -30); // 크게 말한 곳이 교사보다 약 10dB 작다: 문턱은 넘지만 확실하지 않음
+    // 또렷한 말 1초 뒤에 작게 한 말 (고개를 돌리거나 물러나 말함) → 보낸다, 모델이 한 번 더 확인
+    const right = run([quiet(1), speech(3), quiet(1), soft(2), quiet(1)], { voiceDb: -10 });
+    expect(right.segments.map((s) => s.info.doubtful)).toEqual([false, true]);
+    // 또렷한 말이 끝나고 8초 뒤에 들린 작은 말소리 (학생들끼리 하는 말) → 보내지 않는다
+    const later = run([quiet(1), speech(3), quiet(8), soft(2), quiet(1)], { voiceDb: -10 });
+    expect(later.segments.map((s) => s.info.doubtful)).toEqual([false]);
+    // 수업을 시작하고 아직 또렷하게 말한 적이 없을 때도 마찬가지
+    expect(run([quiet(1), soft(2), quiet(1)], { voiceDb: -10 }).segments).toHaveLength(0);
+    // 작은 소리로 기준을 낮추지 않으므로, 작은 말이 이어져도 계속 보내지 않는다
+    expect(run([quiet(1), speech(3), quiet(8), soft(2), quiet(1), soft(2), quiet(1), soft(2), quiet(1)], { voiceDb: -10 }).segments).toHaveLength(1);
+    // '작은 목소리도' 감도에서는 시간과 상관없이 보낸다 (칠판 앞 등 멀리서 말할 때)
+    const high = run([quiet(1), speech(3), quiet(8), soft(2), quiet(1)], { voiceDb: -10, sensitivity: 'high' });
+    expect(high.segments.map((s) => s.info.doubtful)).toEqual([false, true]);
+  });
+
+  it('시끄러운 모둠 활동 중에는 떠드는 소리가 쉼을 메워도 교사 목소리가 끊기면 곧바로 보낸다 (조용한 교실에서는 작게 말한 곳에서 자르지 않는다)', () => {
+    // 떠드는 소리: 교사 목소리(-10dB)보다 약 14dB 작고 쉬는 틈 없이 오르내리며, 큰 곳은 문턱을 넘는다 (예전에는 쉼으로 보지 않았다)
+    const chatter = (sec: number): Piece => ({ sec, db: -24, p: 0.9, wobble: 5 });
+    const noisy = run([chatter(6), quiet(0.6), speech(2), chatter(8), quiet(1)], { voiceDb: -10 });
+    const teacher = noisy.segments.filter((x) => !x.info.doubtful);
+    expect(teacher).toHaveLength(1);
+    // 말 앞 0.3초 + 말 2초 + 교사 목소리가 끊긴 뒤 약 0.45초에서 자른다 (예전에는 최대 길이 근처 7.5초까지 이어졌다)
+    expect(teacher[0].sec).toBeLessThan(3.2);
+    expect(teacher[0].info.endedAgoMs).toBeGreaterThanOrEqual(400);
+    // 조용한 교실: 문장 가운데를 작게 말해도(0.8초) 한 구간으로 보낸다
+    const calm = run([quiet(1), speech(1.5), speech(0.8, -32), speech(1.5), quiet(1)], { voiceDb: -10 });
+    expect(calm.segments).toHaveLength(1);
+    expect(calm.segments[0].sec).toBeGreaterThan(3.8);
+  });
+
   it('지난번에 배운 목소리 크기로 시작하면 첫 말부터 먼 말소리를 거른다', () => {
     const fresh = run([quiet(1), speech(3, -42), quiet(1)]);
     expect(fresh.segments).toHaveLength(1); // 아직 모르면 받는다
@@ -340,17 +372,83 @@ describe('Segmenter', () => {
     expect(learnWith(true)).not.toBeNull();
   });
 
-  it('처음 쓰는 마이크: 선생님 목소리를 익힐 때까지 보내지 않고, 익힌 구간부터 보낸다', () => {
+  it('수업 중 처음 익힐 때: 조용한 방이어도 성대 떨림이 묻힌 말소리(멀리서 혼자 떠드는 소리)로는 익히지 않는다', () => {
+    // 말과 말 사이가 아주 조용해 크기 폭은 크지만(약 40dB), 소리는 울림처럼 고르게 퍼진 말소리
+    let seed = 5;
+    const rand = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+    const frames: Float32Array[] = [];
+    const probs: number[] = [];
+    const add = (db: number, p: number) => {
+      const amp = 10 ** (db / 20) / 0.29;
+      frames.push(Float32Array.from({ length: FRAME }, () => (rand() * 2 - 1) * amp));
+      probs.push(p);
+    };
+    for (let i = 0; i < 40; i++) add(-62, 0.02);
+    for (let b = 0; b < 12; b++) {
+      for (let i = 0; i < 4; i++) add(-22, 0.95);
+      for (let i = 0; i < 3; i++) add(-62, 0.95);
+    }
+    for (let i = 0; i < 40; i++) add(-62, 0.02);
+    const signal = concatWithGap(frames, 0);
+    const seg = new Segmenter({ params: FAST_PARAMS, detector: scripted(probs), onSegment: () => undefined, holdUntilVoice: true });
+    for (let i = 0; i < signal.length; i += 777) seg.push(signal.subarray(i, i + 777));
+    seg.flush();
+    expect(seg.voiceLevel()).toBeNull();
+    expect(seg.isHolding()).toBe(true);
+  });
+
+  it('수업 중 처음 익힐 때: 모둠 활동 소리가 커도 마이크 가까이에서 또렷하게 말하면 바로 익힌다', () => {
+    // 실제 말소리(가까이) 뒤에 여럿이 계속 떠드는 소리(크게 말한 곳보다 15dB 작게)가 깔려 말과 말 사이가 조용하지 않다
+    const talk = readWav(path.join(root, 'test/fixtures/speech-ko.wav'));
+    const speechDbs: number[] = [];
+    for (let i = 0; i + FRAME <= talk.length; i += FRAME) speechDbs.push(frameDb(talk.subarray(i, i + FRAME)));
+    const loud = [...speechDbs].sort((a, b) => a - b)[Math.floor(speechDbs.length * 0.9)];
+    const signal = concatWithGap([new Float32Array(3 * SR), talk, new Float32Array(SR)], 0);
+    // 여럿이 떠드는 소리: 같은 말소리 4개를 서로 어긋나게 겹친 것
+    const babble = new Float32Array(signal.length);
+    for (const offset of [0.3, 0.9, 1.4, 2.1]) {
+      const shift = Math.round(offset * SR);
+      for (let i = 0; i < babble.length; i++) babble[i] += talk[(i + shift) % talk.length];
+    }
+    let energy = 0;
+    for (const v of babble) energy += v * v;
+    const gain = 10 ** ((loud - 15) / 20) / Math.sqrt(energy / babble.length);
+    for (let i = 0; i < signal.length; i++) signal[i] += babble[i] * gain;
+    const got: SegmentInfo[] = [];
+    const seg = new Segmenter({ params: FAST_PARAMS, detector: loadVad(), onSegment: (_pcm, info) => got.push(info), holdUntilVoice: true });
+    for (let i = 0; i < signal.length; i += 777) seg.push(signal.subarray(i, i + 777));
+    seg.flush();
+    expect(seg.voiceLevel()).not.toBeNull();
+    expect(seg.isHolding()).toBe(false);
+    // 목소리를 익힌 그 말은 '확실하지 않음'으로 보낸다
+    expect(got.length).toBeGreaterThanOrEqual(1);
+    expect(got[0].doubtful).toBe(true);
+  });
+
+  it('처음 쓰는 마이크: 목소리를 익힐 때까지 보내지 않다가, 익히는 순간 바로 앞에 같은 크기로 한 말도 함께 보낸다', () => {
     // 짧은 말(0.5초: 목소리를 배우기엔 짧음) → 한 문장(배움) → 한 문장
     const pieces = [quiet(1), speech(0.5), quiet(1), speech(3), quiet(1), speech(3), quiet(1)];
     const plain = run(pieces, { params: FAST_PARAMS });
     expect(plain.segments.map((s) => s.info.doubtful)).toEqual([true, true, false]);
     const held = run(pieces, { params: FAST_PARAMS, hold: true });
-    // 짧은 말은 보내지 않고, 목소리를 익힌 문장은 '확실하지 않음'으로, 그다음은 평소처럼
-    expect(held.segments.map((s) => s.info.doubtful)).toEqual([true, false]);
-    expect(held.segments[0].sec).toBeGreaterThan(2.5);
+    // 짧은 말은 목소리를 익히는 순간 늦게(말이 끝난 지 몇 초 뒤) 보내고, 목소리를 익힌 문장도 '확실하지 않음'으로, 그다음은 평소처럼
+    expect(held.segments.map((s) => s.info.doubtful)).toEqual([true, true, false]);
+    expect(held.segments[0].sec).toBeLessThan(1.2);
+    expect(held.segments[0].info.endedAgoMs).toBeGreaterThan(3000);
+    expect(held.segments[1].sec).toBeGreaterThan(2.5);
     expect(held.seg.isHolding()).toBe(false);
     expect(held.voice).not.toBeNull();
+  });
+
+  it('처음 쓰는 마이크: 익히기 전에 한참 작게 들린 말·오래전 말은 익힌 뒤에도 보내지 않는다', () => {
+    // 멀리서 들린 말(교사 목소리보다 20dB 작음)
+    const far = run([quiet(1), speech(0.6, -40), quiet(1), speech(3), quiet(1)], { params: FAST_PARAMS, hold: true });
+    expect(far.segments.map((s) => s.info.doubtful)).toEqual([true]);
+    expect(far.segments[0].sec).toBeGreaterThan(2.5);
+    // 10초보다 전에 한 말
+    const old = run([quiet(1), speech(0.5), quiet(11), speech(3), quiet(1)], { params: FAST_PARAMS, hold: true });
+    expect(old.segments).toHaveLength(1);
+    expect(old.segments[0].sec).toBeGreaterThan(2.5);
   });
 
   it('처음 쓰는 마이크: 목소리를 익히기 전에 들린 짧은 말소리는 보내지 않는다', () => {
@@ -376,6 +474,20 @@ describe('Segmenter', () => {
     for (let i = 0; i < signal.length; i += 777) seg.push(signal.subarray(i, i + 777));
     seg.flush();
     expect(got.map((i) => i.doubtful)).toEqual([true]);
+  });
+
+  it('바로 시작을 누르면 기다리는 동안 들린 가장 최근 말 하나를 보낸다 (확실하지 않음)', () => {
+    const { signal, probs } = build([quiet(1), speech(0.5, -40), quiet(1), speech(0.5, -40), quiet(1)]);
+    const got: SegmentInfo[] = [];
+    const seg = new Segmenter({ params: FAST_PARAMS, detector: scripted(probs), onSegment: (_pcm, info) => got.push(info), holdUntilVoice: true });
+    for (let i = 0; i < signal.length; i += 777) seg.push(signal.subarray(i, i + 777));
+    expect(got).toHaveLength(0);
+    seg.releaseHold();
+    expect(got).toHaveLength(1);
+    expect(got[0].doubtful).toBe(true);
+    expect(got[0].endedAgoMs).toBeGreaterThan(500);
+    seg.releaseHold(); // 두 번 눌러도 다시 보내지 않는다
+    expect(got).toHaveLength(1);
   });
 
   it('Live 모드: 목소리를 익히는 동안 시작한 말은 흘려 보내지 않는다', () => {
@@ -446,7 +558,14 @@ describe('Segmenter', () => {
       params: NORMAL_PARAMS,
       detector: scripted(probs),
       onSegment: (_pcm, info) => segments.push(info),
-      stream: { audio: (utterance, pcm) => audio.push({ utterance, len: pcm.length }), end: (utterance) => ends.push(utterance) },
+      stream: {
+        audio: (utterance, pcm) => audio.push({ utterance, len: pcm.length }),
+        end: (utterance, kept) => {
+          ends.push(utterance);
+          expect(kept).toBe(true);
+        },
+      },
+      voiceDb: -11,
     });
     for (let i = 0; i < signal.length; i += 777) seg.push(signal.subarray(i, i + 777));
     seg.flush();
@@ -467,12 +586,62 @@ describe('Segmenter', () => {
       detector: scripted(probs),
       onSegment: (_pcm, info) => events.push(`seg${info.utterance}`),
       stream: { audio: () => undefined, end: (utterance) => events.push(`end${utterance}`) },
+      // 작은 목소리도 받는 감도: 이 소리의 작은 음절(-30dB)도 말소리로 받아 숨 쉼으로 보지 않게
+      voiceDb: -11,
+      sensitivity: 'high',
     });
     for (let i = 0; i < signal.length; i += 777) seg.push(signal.subarray(i, i + 777));
     seg.flush();
     expect(events.filter((e) => e.startsWith('seg')).length).toBeGreaterThanOrEqual(2);
     expect(events.filter((e) => e.startsWith('end'))).toHaveLength(1);
     expect(events.at(-1)?.startsWith('end')).toBe(true);
+  });
+
+  it('Live 모드: 목소리를 모르거나 교사 목소리보다 한참 작게 시작한 말은 흘려 보내지 않는다 (구간으로만 보내 모델이 확인)', () => {
+    const streamedWith = (voiceDb: number | null, pieces: Piece[]) => {
+      const { signal, probs } = build(pieces);
+      const streamed = new Set<number>();
+      const segments: SegmentInfo[] = [];
+      const seg = new Segmenter({
+        params: FAST_PARAMS,
+        detector: scripted(probs),
+        onSegment: (_pcm, info) => segments.push(info),
+        stream: { audio: (utterance) => streamed.add(utterance), end: () => undefined },
+        voiceDb,
+        sensitivity: 'high',
+      });
+      for (let i = 0; i < signal.length; i += 777) seg.push(signal.subarray(i, i + 777));
+      seg.flush();
+      return { streamed: streamed.size, segments };
+    };
+    // 목소리를 알고 그 크기로 말함 → 흘려 보냄
+    expect(streamedWith(-11, [quiet(1), speech(3), quiet(1)]).streamed).toBe(1);
+    // 목소리를 모름 → 구간으로만
+    const unknown = streamedWith(null, [quiet(1), speech(3), quiet(1)]);
+    expect(unknown.streamed).toBe(0);
+    expect(unknown.segments).toHaveLength(1);
+    // 교사 목소리보다 약 13dB 작은 말 → 구간으로만 ('확실하지 않음')
+    const far = streamedWith(-11, [quiet(1), speech(3, -33), quiet(1)]);
+    expect(far.streamed).toBe(0);
+    expect(far.segments.map((x) => x.doubtful)).toEqual([true]);
+  });
+
+  it('Live 모드: 흘려 보낸 말을 버리면(너무 짧은 소리 등) 끝을 알릴 때 버렸다고 알린다', () => {
+    const { signal, probs } = build([quiet(1), speech(0.2), quiet(2.5), speech(3), quiet(1)]);
+    const ends: { utterance: number; kept: boolean }[] = [];
+    const segments: SegmentInfo[] = [];
+    const seg = new Segmenter({
+      params: NORMAL_PARAMS,
+      detector: scripted(probs),
+      onSegment: (_pcm, info) => segments.push(info),
+      stream: { audio: () => undefined, end: (utterance, kept) => ends.push({ utterance, kept }) },
+      voiceDb: -11,
+    });
+    for (let i = 0; i < signal.length; i += 777) seg.push(signal.subarray(i, i + 777));
+    seg.flush();
+    expect(segments).toHaveLength(1);
+    expect(ends.map((e) => e.kept)).toEqual([false, true]);
+    expect(ends[1].utterance).toBe(segments[0].utterance);
   });
 
   it('말 시작·말하는 중·문턱을 알린다 (화면의 소리 막대)', () => {

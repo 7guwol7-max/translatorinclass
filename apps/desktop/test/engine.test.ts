@@ -263,6 +263,78 @@ describe('Pipeline + 모델 묶음', () => {
     expect(captions.at(-1)).toMatchObject({ transcript: 'b 가 받음', final: true });
   });
 
+  it('받는 중에 같은 번역을 또 쓰기 시작하면(모델 고장) 그 요청을 끊고 다른 모델 답을 쓴다', async () => {
+    const looping = (text: string): SegmentResult => ({ ...ok(text), translations: { ru: 'Команда' }, looping: true });
+    const { pipeline, calls, captions } = setup(['loop', 'b'], {
+      loop: (c, onPartial) => after(700, () => {
+        onPartial?.({ ...ok('지질조사국 천문지질학팀'), translations: { ru: 'Команда астрогеологии' } });
+        return after(300, () => { onPartial?.(looping('지질조사국 천문지질학팀')); return after(30_000, () => ok('끝없음'), c.signal); }, c.signal);
+      }, c.signal),
+      b: () => after(900, () => ok('b 가 받음')),
+    }, { hedgeRequests: false, studentLanguages: ['ru'] });
+    pipeline.enqueue('teacher', second(3));
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(calls.map((c) => c.model)).toEqual(['loop', 'b']);
+    expect(calls[0].signal?.aborted).toBe(true);
+    expect(captions.at(-1)).toMatchObject({ transcript: 'b 가 받음', final: true });
+    await vi.runAllTimersAsync();
+    expect(captions.filter((c) => c.final)).toHaveLength(1);
+  });
+
+  it('한두 글자만 되풀이한 받아쓰기(모델 고장)는 보여주지 않고 다른 모델로 다시 받는다', async () => {
+    const { pipeline, calls, captions } = setup(['glitch', 'b'], {
+      glitch: (c, onPartial) => after(600, () => {
+        onPartial?.({ ...ok('ʆʆʆʆ ʆʆʆʆʆʆ'), translations: {} });
+        return after(1_500, () => ok('ʆʆʆʆ ʆʆʆʆʆʆ ʆʆʆʆʆ ʆʆʆʆʆ'), c.signal);
+      }, c.signal),
+      b: () => after(900, () => ok('잎의 엽록체에서 햇빛을 이용해')),
+    }, { hedgeRequests: false });
+    pipeline.enqueue('auto', second(4));
+    await vi.runAllTimersAsync();
+    expect(calls.map((c) => c.model)).toEqual(['glitch', 'b']);
+    expect(captions.some((c) => c.transcript.includes('ʆ'))).toBe(false);
+    expect(captions.at(-1)).toMatchObject({ speaker: 'teacher', transcript: '잎의 엽록체에서 햇빛을 이용해', translations: { vi: 'vi:잎의 엽록체에서 햇빛을 이용해' }, final: true });
+  });
+
+  it('끊긴 문장을 이어받는 답에 되풀이 표시(〃)가 나오면 보여주지 않고 다른 모델로 문장 전체 번역을 다시 받는다', async () => {
+    let aCalls = 0;
+    const { pipeline, calls, captions } = setup(['a', 'b'], {
+      a: (c, onPartial) => {
+        aCalls++;
+        if (aCalls === 1) return after(700, () => ({ lang: 'ko', transcript: '잎의 엽록체에서 물로', translations: { ru: 'В хлоропластах листьев из воды' }, complete: false }));
+        return after(600, () => {
+          onPartial?.({ lang: 'ko', transcript: '〃〃포도당을 만들', translations: {} });
+          return after(400, () => ({ lang: 'ko', transcript: '〃〃포도당을 만들어요.', translations: { ru: 'С исадуждейи и вади' }, complete: true }), c.signal);
+        }, c.signal);
+      },
+      b: () => after(900, () => ({ lang: 'ko', transcript: '포도당을 만들어요.', translations: { ru: 'В хлоропластах листьев из воды образуется глюкоза.' }, complete: true })),
+    }, { hedgeRequests: false, studentLanguages: ['ru'] });
+    pipeline.enqueue('teacher', second(3));
+    await vi.runAllTimersAsync();
+    pipeline.enqueue('teacher', second(2));
+    await vi.runAllTimersAsync();
+    expect(calls.map((c) => c.model)).toEqual(['a', 'a', 'b']);
+    expect(calls[1].signal?.aborted).toBe(true);
+    expect(captions.some((c) => c.transcript.includes('〃') || (c.translations.ru ?? '').includes('исадуждейи'))).toBe(false);
+    const finals = captions.filter((c) => c.final);
+    expect(finals.at(-1)).toMatchObject({ id: finals[0].id, transcript: '잎의 엽록체에서 물로 포도당을 만들어요.', translations: { ru: 'В хлоропластах листьев из воды образуется глюкоза.' } });
+  });
+
+  it('첫 글자 뒤 답이 몇 초 안에 끝나지 않으면 그 요청을 끊고 다른 모델로 넘긴다', async () => {
+    const { pipeline, calls, captions } = setup(['stall', 'b'], {
+      stall: (c, onPartial) => after(800, () => { onPartial?.(ok('지질조사국')); return after(29_000, () => ok('너무 늦은 답'), c.signal); }, c.signal),
+      b: () => after(1_200, () => ok('b 가 받음')),
+    }, { hedgeRequests: false, studentLanguages: ['ru'] });
+    pipeline.enqueue('teacher', second(3));
+    // 첫 글자 0.8초 + 답 기다림 3.3초 → 4.1초에 넘기고, b 가 1.2초 뒤 답한다
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(calls.map((c) => c.model)).toEqual(['stall']);
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(calls.map((c) => c.model)).toEqual(['stall', 'b']);
+    expect(calls[0].signal?.aborted).toBe(true);
+    expect(captions.at(-1)).toMatchObject({ transcript: 'b 가 받음', final: true });
+  });
+
   it('자동 채널에서 외국어 문장을 ko 로 잘못 붙이면 학생 말로 한 번 더 물어 한국어 번역을 받는다', async () => {
     const prompts: string[] = [];
     const settings: Settings = { ...DEFAULT_SETTINGS, requestsPerMinute: 60, dailyRequestLimit: 100, hedgeRequests: false };

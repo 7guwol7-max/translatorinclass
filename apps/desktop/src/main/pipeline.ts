@@ -8,7 +8,7 @@
 
 import type { Caption, Channel, QuotaPressure, QuotaStatus, Settings, StatusMessage } from '../shared/types';
 import { buildSegmentPrompt, contextLine, scriptMismatch, speakerFor, translationTargets, type SegmentResult } from '../shared/prompts';
-import { holdPartial, noiseReason, stripSoundTags } from '../shared/filters';
+import { holdPartial, isGlitch, noiseReason, stripSoundTags } from '../shared/filters';
 import { concatWithGap, durationSec, encodeWav } from '../shared/wav';
 import { ProviderError } from './providers/errors';
 import { nextPacificMidnight, type QuotaTracker } from './quota';
@@ -37,6 +37,13 @@ const DEFAULT_RPM_BY_MODE = { fast: 12, balanced: 7, saving: 3 } as const;
 const LATENCY_WINDOW = 8;
 /** 첫 글자가 이 안에 안 오면 그 요청은 포기하고 다른 모델로 넘긴다 (무료 등급은 가끔 30초 넘게 멈춤) */
 const FIRST_TOKEN_TIMEOUT_MS = 10_000;
+/**
+ * 첫 글자가 온 뒤 답을 다 받기까지 기다리는 시간: 3초 + 소리 1초·번역 언어 하나마다 0.1초.
+ * 그 안에 안 끝나면 멈췄거나 같은 번역을 끝없이 되풀이하는 것으로 보고 그 요청은 버리고 다른 모델로 넘긴다
+ * (실제로 한 요청이 30초 동안 번역을 되풀이하며 엉뚱한 글을 보여 준 적이 있다. 보통은 첫 글자 뒤 1초 안에 끝난다)
+ */
+const ANSWER_BASE_MS = 3_000;
+const ANSWER_PER_SEC_MS = 100;
 /** 한 구간에 보낼 최대 요청 수 (처음 + 한 번 더 + 오류 시 넘기기) */
 const MAX_ATTEMPTS = 3;
 /** '한 번 더 보내기'는 최근 3분 동안 보낸 요청의 이 비율까지만 (무료 한도를 너무 빨리 쓰지 않게) */
@@ -413,7 +420,8 @@ export class Pipeline {
     };
 
     const wav = encodeWav(batch.pcm);
-    let result = cleanResult(await this.race(model, wav, prompt, onPartial));
+    const audioSec = durationSec(batch.pcm);
+    let result = cleanResult(await this.race(model, wav, audioSec, prompt, onPartial));
     if (!result.transcript && lastPartial) result = cleanResult(lastPartial);
     let noise = this.noise(result, batch);
     // 언어를 잘못 붙였으면(예: 베트남어 문장을 ko 로) 화자를 정해 한 번 더 물어 필요한 번역을 받는다 (잡음이면 묻지 않는다)
@@ -423,7 +431,7 @@ export class Pipeline {
       const model2 = this.deps.pool.pick() ?? model;
       this.deps.quota.noteSent(model2);
       try {
-        const r2 = cleanResult(await this.race(model2, wav, again, () => undefined));
+        const r2 = cleanResult(await this.race(model2, wav, audioSec, again, () => undefined));
         if (r2.transcript) result = { ...r2, lang: r2.lang || (fix === 'teacher' ? 'ko' : result.lang) };
       } catch {
         // 다시 묻기에 실패하면 처음 답을 그대로 쓴다
@@ -492,17 +500,20 @@ export class Pipeline {
   /**
    * 한 구간을 받아쓴다. 첫 글자가 늦으면 다른 모델로 한 번 더 보내고(헤징), 연결·서버 오류면 다른 모델로 바로 넘긴다.
    * 먼저 받아쓰기를 보내기 시작한 쪽의 중간 결과만 화면에 내보내고, 먼저 끝난 쪽 답을 쓰며, 나머지는 끊는다.
+   * 받는 중에 모델이 고장 난 것(같은 번역을 또 쓰기 시작함, 한두 글자만 되풀이)이 보이거나 첫 글자 뒤 답이 제때 끝나지 않으면
+   * 그 요청은 버리고(화면에 보이지 않게) 다른 모델로 넘긴다.
    */
-  private race(primary: string, wav: Uint8Array, prompt: string, onPartial: (p: SegmentResult) => void): Promise<SegmentResult> {
+  private race(primary: string, wav: Uint8Array, audioSec: number, prompt: string, onPartial: (p: SegmentResult) => void): Promise<SegmentResult> {
     const { pool, quota } = this.deps;
     const s = this.deps.getSettings();
+    const answerMs = ANSWER_BASE_MS + ANSWER_PER_SEC_MS * audioSec * Math.max(1, s.studentLanguages.length);
     interface Attempt {
       model: string;
       ctrl: AbortController;
       startedAt: number;
       firstAt: number;
       done: boolean;
-      /** 첫 글자를 기다리다 포기해 끊었는지 */
+      /** 늦거나 고장 나서 포기해 끊었는지 */
       timedOut: boolean;
       timer: unknown;
     }
@@ -536,27 +547,45 @@ export class Pipeline {
         }
         finish(() => reject(err));
       };
+      /** 늦거나 고장 난 요청을 끊고 다른 모델로 넘긴다 (서버는 이미 처리했을 수 있어 사용량에 넣는다) */
+      const giveUp = (a: Attempt, message: string) => {
+        if (settled || a.done) return;
+        a.timedOut = true;
+        a.done = true;
+        if (a.timer !== null) this.clearTimer(a.timer);
+        a.timer = null;
+        a.ctrl.abort();
+        quota.count(a.model);
+        pool.recordFailure(a.model);
+        pool.recordSlow(a.model, this.now() - a.startedAt);
+        if (leader === a) leader = null;
+        afterFailure(new ProviderError('server', message));
+      };
       const start = (model: string, counted: boolean) => {
         const a: Attempt = { model, ctrl: new AbortController(), startedAt: this.now(), firstAt: 0, done: false, timedOut: false, timer: null };
         attempts.push(a);
         if (!counted) quota.noteSent(model);
+        // 너무 오래 아무것도 안 오면 끊고 다른 모델로
         a.timer = this.setTimer(() => {
           a.timer = null;
-          if (settled || a.done || a.firstAt) return;
-          // 너무 오래 아무것도 안 오면 끊고 다른 모델로
-          a.timedOut = true;
-          a.done = true;
-          a.ctrl.abort();
-          quota.count(model);
-          pool.recordFailure(model);
-          pool.recordSlow(model, this.now() - a.startedAt);
-          if (leader === a) leader = null;
-          afterFailure(new ProviderError('server', 'Gemini 응답이 너무 늦습니다'));
+          if (!a.firstAt) giveUp(a, 'Gemini 응답이 너무 늦습니다');
         }, FIRST_TOKEN_TIMEOUT_MS);
         this.deps
           .transcribe(model, wav, prompt, (p) => {
             if (settled || a.done) return;
-            if (!a.firstAt) a.firstAt = this.now();
+            if (p.looping || isGlitch(p.transcript)) {
+              giveUp(a, 'Gemini 가 엉뚱한 글을 만들어 다른 모델로 다시 받습니다');
+              return;
+            }
+            if (!a.firstAt) {
+              a.firstAt = this.now();
+              // 첫 글자가 왔으면 이제 답이 제때 끝나는지 본다 (멈추거나 같은 번역을 되풀이하면 끝나지 않는다)
+              if (a.timer !== null) this.clearTimer(a.timer);
+              a.timer = this.setTimer(() => {
+                a.timer = null;
+                giveUp(a, 'Gemini 응답이 끝나지 않습니다');
+              }, answerMs);
+            }
             if (!leader) {
               leader = a;
               if (hedgeTimer !== null) this.clearTimer(hedgeTimer);

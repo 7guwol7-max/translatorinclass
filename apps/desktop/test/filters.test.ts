@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { holdPartial, isBoilerplate, isFillerOnly, noiseReason, speechUnits, stripSoundTags, tooLongFor } from '../src/shared/filters';
+import { holdPartial, isBoilerplate, isFillerOnly, isGlitch, noiseReason, speechUnits, stripSoundTags, tooLongFor } from '../src/shared/filters';
 
 describe('받아쓰기 거르기', () => {
   it('소리 표시만 있으면 빈 글로 본다', () => {
@@ -68,5 +68,23 @@ describe('받아쓰기 거르기', () => {
     expect(holdPartial('Thank you for', 1)).toBe(true);
     expect(holdPartial('자, 오늘은', 1)).toBe(false);
     expect(holdPartial('오늘은 광합성을', 1)).toBe(false);
+  });
+
+  it('한두 글자만 되풀이한 글은 모델 고장으로 본다 (웃음·군말·짧은 대답은 아님), 받는 중에도 보여주지 않는다', () => {
+    expect(isGlitch('ʆʆʆʆ ʆʆʆʆʆʆ ʆʆʆʆʆ ʆʆʆʆʆ')).toBe(true);
+    expect(isGlitch('ʆʆʆʆ ʆʆʆʆ')).toBe(true);
+    expect(isGlitch('abab abab abab')).toBe(true);
+    expect(isGlitch('ʆʆʆʆ')).toBe(false);
+    expect(isGlitch('하하하하 하하하하')).toBe(false);
+    expect(isGlitch('ㅋㅋㅋㅋㅋㅋㅋㅋㅋ')).toBe(false);
+    expect(isGlitch('네 네 네')).toBe(false);
+    expect(isGlitch('잎의 엽록체에서 햇빛을 이용해')).toBe(false);
+    // 끊긴 문장을 이어받을 때 앞부분을 되풀이 표시로 적은 답 (실제로 번역도 알아볼 수 없게 나왔다)
+    expect(isGlitch('〃〃포도당을 만들어요.')).toBe(true);
+    expect(noiseReason({ transcript: '〃〃포도당을 만들어요.', speechSec: 1.1 })).toBe('glitch');
+    expect(noiseReason({ transcript: 'ʆʆʆʆ ʆʆʆʆʆʆ ʆʆʆʆʆ', speechSec: 4 })).toBe('glitch');
+    expect(holdPartial('ʆʆʆ', 4)).toBe(true);
+    expect(holdPartial('네', 1)).toBe(false);
+    expect(holdPartial('네 네', 1)).toBe(false);
   });
 });

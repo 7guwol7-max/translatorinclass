@@ -24,7 +24,7 @@ const api: RendererApi = {
   sendSegment: (channel, pcm, info) => ipcRenderer.send('audio:segment', channel, pcm, info),
   noteSpeaking: (channel) => ipcRenderer.send('audio:speaking', channel),
   sendAudio: (channel, utterance, pcm) => ipcRenderer.send('audio:stream', channel, utterance, pcm),
-  endAudio: (channel, utterance) => ipcRenderer.send('audio:stream-end', channel, utterance),
+  endAudio: (channel, utterance, kept) => ipcRenderer.send('audio:stream-end', channel, utterance, kept),
   testLive: () => ipcRenderer.invoke('live:test'),
   getLiveStatus: () => ipcRenderer.invoke('live:status'),
   onLiveStatus: listen('live'),

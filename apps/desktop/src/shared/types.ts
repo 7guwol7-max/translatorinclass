@@ -304,8 +304,8 @@ export interface RendererApi {
   noteSpeaking(channel: Channel): void;
   /** Live 모드: 말하는 동안의 소리 (약 0.1초씩) */
   sendAudio(channel: Channel, utterance: number, pcm16k: Float32Array): void;
-  /** Live 모드: 말 한 덩이가 끝남 */
-  endAudio(channel: Channel, utterance: number): void;
+  /** Live 모드: 말 한 덩이가 끝남. kept=false 면 화면이 그 말을 잡음·떠드는 소리로 보고 버렸다 (자막을 내지 않는다) */
+  endAudio(channel: Channel, utterance: number, kept: boolean): void;
   testLive(): Promise<TestResult>;
   getLiveStatus(): Promise<LiveStatus>;
   onLiveStatus(cb: (status: LiveStatus) => void): () => void;

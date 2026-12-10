@@ -802,13 +802,13 @@ function registerIpc(): void {
     if (!fromApp(event) || !listening || !isChannel(channel)) return;
     if (!(pcm instanceof Float32Array) || pcm.length === 0 || pcm.length > MAX_SEGMENT_SAMPLES) return;
     const meta = segmentInfo(info);
-    // Live 모드: Live 가 그 말에 답하지 않을 때만 기존 방식으로 처리하도록 맡긴다
-    if (settings.get().liveMode && meta) live.segment(channel, meta.utterance, pcm);
+    // Live 모드: Live 가 그 말에 답하지 않거나 확인이 필요한 말(멀리서 들린 말일 수 있음)일 때만 기존 방식으로 처리하도록 맡긴다
+    if (settings.get().liveMode && meta) live.segment(channel, meta.utterance, pcm, meta);
     else pipeline.enqueue(channel, pcm, undefined, meta ?? {});
   });
-  // 말하는 중: 연결을 미리 열어 둔다 (Live 모드는 연결이 늘 열려 있어 필요 없다)
+  // 말하는 중: 연결을 미리 열어 둔다 (Live 모드에서도 흘려 보내지 않은 말은 기존 방식으로 보낸다)
   ipcMain.on('audio:speaking', (event, channel: unknown) => {
-    if (!fromApp(event) || !listening || !isChannel(channel) || settings.get().liveMode) return;
+    if (!fromApp(event) || !listening || !isChannel(channel)) return;
     pipeline.speaking();
   });
   ipcMain.on('audio:stream', (event, channel: unknown, utterance: unknown, pcm: unknown) => {
@@ -816,9 +816,9 @@ function registerIpc(): void {
     if (!(pcm instanceof Float32Array) || pcm.length === 0 || pcm.length > MAX_STREAM_SAMPLES) return;
     live.audio(channel, utterance, pcm);
   });
-  ipcMain.on('audio:stream-end', (event, channel: unknown, utterance: unknown) => {
+  ipcMain.on('audio:stream-end', (event, channel: unknown, utterance: unknown, kept: unknown) => {
     if (!fromApp(event) || !isChannel(channel) || !isUtterance(utterance)) return;
-    live.end(channel, utterance);
+    live.end(channel, utterance, kept !== false);
   });
 }
 
@@ -877,7 +877,7 @@ function createPipeline(): void {
     },
     onStatus: (message) => control?.webContents.send('status', message),
     onLiveStatus: (s) => control?.webContents.send('live', s),
-    fallback: (channel, pcm, slot) => pipeline.enqueue(channel, pcm, slot),
+    fallback: (channel, pcm, slot, meta) => pipeline.enqueue(channel, pcm, slot, meta ?? {}),
     nextSeq: () => pipeline.nextSeq(),
     noteLatency: (ms) => {
       pipeline.noteLatency(ms);
