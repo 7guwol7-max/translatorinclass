@@ -127,6 +127,24 @@ export class ModelPool {
     return times.length > 0 ? Math.min(...times) : null;
   }
 
+  /** 다 기다리는 중일 때, 가장 먼저 풀리는 모델이 분당 한도가 아니라 연결·서버 오류 때문에 쉬는 중인지 */
+  waitingOnErrors(): boolean {
+    const now = this.now();
+    let soonest = Infinity;
+    let onErrors = false;
+    for (const m of this.list()) {
+      if (!this.usable(m)) continue;
+      const cool = this.cooldownUntil.get(m) ?? 0;
+      const limit = this.quota.nextAllowedAt(m);
+      const at = Math.max(cool, limit);
+      if (at < soonest) {
+        soonest = at;
+        onErrors = cool > now && cool >= limit;
+      }
+    }
+    return onErrors;
+  }
+
   allExhausted(): boolean {
     return this.list().every((m) => !this.usable(m));
   }

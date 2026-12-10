@@ -16,8 +16,8 @@
     <span id="state" class="status-pill off"><i></i><span id="stateText">대기 중</span></span>
     <span id="topLatency" class="top-sub"></span>
     <div class="meters">
-      <div class="meter" title="교사 마이크 소리 크기"><svg viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></svg><span>교사</span><i><b id="meterTeacher"></b></i></div>
-      <div class="meter hidden" id="meterStudentWrap" title="학생 마이크 소리 크기"><svg viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></svg><span>학생</span><i><b id="meterStudent"></b></i></div>
+      <div class="meter" title="교사 마이크 소리 크기"><svg viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></svg><span>교사</span><i><b id="meterTeacher"></b><s id="meterTeacherGate" class="hidden"></s></i></div>
+      <div class="meter hidden" id="meterStudentWrap" title="학생 마이크 소리 크기"><svg viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></svg><span>학생</span><i><b id="meterStudent"></b><s id="meterStudentGate" class="hidden"></s></i></div>
     </div>
     <button class="quota" id="quota" type="button" data-goto="speed" title="오늘 Gemini 무료 사용량 자세히 보기">
       <span class="quota-text"><span>오늘 남은 무료 사용</span><b id="quotaText">—</b></span>
@@ -196,11 +196,21 @@
             <label><input type="radio" name="micMode" value="auto"><span>교사·학생 같이 쓰기 (자동 구분)</span></label>
             <label><input type="radio" name="micMode" value="teacher"><span>교사 전용 (한국어만)</span></label>
           </div>
+          <div class="field">
+            <label>말소리로 받을 크기</label>
+            <div class="seg">
+              <label><input type="radio" name="micSensitivity" value="low"><span>가까운 목소리만</span></label>
+              <label><input type="radio" name="micSensitivity" value="normal"><span>보통 (추천)</span></label>
+              <label><input type="radio" name="micSensitivity" value="high"><span>작은 목소리도</span></label>
+            </div>
+            <p class="hint">선생님이 말하지 않는데 자막이 나오면 <b>가까운 목소리만</b>, 선생님 말을 자주 놓치면 <b>작은 목소리도</b>로 바꿔 보세요. 기침·책상 소리·멀리서 떠드는 소리는 어느 설정에서나 거릅니다.</p>
+          </div>
           <div class="mic-test">
             <button id="micTest" type="button" class="btn">마이크 시험하기</button>
             <div id="micTestLevel" class="level-bars small" aria-hidden="true"></div>
             <span id="micTestNote" class="hint"></span>
           </div>
+          <p class="hint">마이크 시험에서 평소처럼 한두 문장 말하면 그 목소리 크기를 기억해, 첫 수업부터 먼 잡담을 더 잘 거릅니다. 수업하면서도 조금씩 배워요.</p>
         </div>
         <div class="card">
           <div class="field"><label for="studentMic">학생 마이크 <em>선택</em></label><select id="studentMic"></select></div>
@@ -230,10 +240,10 @@
           <h3>자막 속도</h3>
           <div class="option-cards">
             <label class="option"><input type="radio" name="latency" value="fast"><span><b>빠르게 <em class="tag free">추천</em></b><small>짧게 끊어 바로 보냄. 무료 사용량을 가장 많이 씀</small></span></label>
-            <label class="option"><input type="radio" name="latency" value="balanced"><span><b>보통</b><small>짧은 말을 모아 보냄. 자막이 2~3초 더 늦음</small></span></label>
-            <label class="option"><input type="radio" name="latency" value="saving"><span><b>절약</b><small>길게 묶어 보냄. 사용량이 약 4분의 1</small></span></label>
+            <label class="option"><input type="radio" name="latency" value="balanced"><span><b>보통</b><small>짧은 말을 모아 보냄. 자막이 0.5~1초쯤 늦음</small></span></label>
+            <label class="option"><input type="radio" name="latency" value="saving"><span><b>절약</b><small>길게 묶어 보냄. 사용량이 약 4분의 1, 자막이 몇 초 늦음</small></span></label>
           </div>
-          <p class="hint">오늘 남은 무료 사용량이 20% 아래로 내려가면 자동으로 '절약'이 됩니다.</p>
+          <p class="hint">오늘 남은 무료 사용량이 20% 아래로 내려가면 한 단계 느린 설정으로 자동으로 바뀝니다 (빠르게 → 보통 → 절약).</p>
         </div>
         <div class="card">
           <h3>번역</h3>
@@ -384,7 +394,7 @@
             <label><input type="radio" name="wizMicMode" value="auto"><span>교사·학생 같이 쓰기 (자동 구분)</span></label>
             <label><input type="radio" name="wizMicMode" value="teacher"><span>교사 전용 (한국어만)</span></label>
           </div>
-          <p class="lead">아무 말이나 해 보세요. 막대가 움직이면 잘 들리는 거예요.</p>
+          <p class="lead">평소 수업할 때처럼 한두 문장 말해 보세요. 막대가 초록색으로 선 위로 올라오면 잘 들리는 거예요. 이때 들린 목소리 크기를 기억해 멀리서 떠드는 소리를 거릅니다.</p>
           <div id="wizLevel" class="level-bars" aria-hidden="true"></div>
           <p id="wizMicNote" class="hint"></p>
         </section>

@@ -34,6 +34,9 @@ for (const [from, to] of [
   ['src/renderer/overlay/overlay.css', 'dist/renderer/overlay/overlay.css'],
   ['src/student/index.html', 'dist/student/index.html'],
   ['src/student/student.css', 'dist/student/student.css'],
+  // 말소리 판별 모델 (Silero VAD 가중치, MIT) — 컨트롤 화면이 fetch 로 불러온다
+  ['src/renderer/audio/silero-vad-16k.bin', 'dist/renderer/control/silero-vad-16k.bin'],
+  ['src/renderer/audio/LICENSE-silero-vad.txt', 'dist/renderer/control/LICENSE-silero-vad.txt'],
 ]) {
   await cp(from, to);
 }

@@ -9,6 +9,7 @@ import type {
   KeyProvider,
   LatencyMode,
   LiveStatus,
+  MicSensitivity,
   OverlayAnchor,
   QuotaPressure,
   QuotaStatus,
@@ -33,6 +34,9 @@ let overlayVisible = true;
 let displays: DisplayInfo[] = [];
 let liveStatus: LiveStatus | null = null;
 const levels = { teacher: -90, student: -90 };
+/** 마이크마다 지금 말소리로 받는 문턱(dB)과 마지막으로 말소리를 받은 시각 */
+const gates = { teacher: -90, student: -90 };
+const speakingAt = { teacher: 0, student: 0 };
 
 const ANCHOR_LABEL: Record<OverlayAnchor, string> = {
   'top-left': '위 왼쪽', 'top-center': '위 가운데', 'top-right': '위 오른쪽',
@@ -47,7 +51,36 @@ async function save(patch: Partial<Settings>): Promise<void> {
   settings = await api.updateSettings(patch);
   render();
   if ('latencyMode' in patch) applyTuning();
+  if ('micSensitivity' in patch) {
+    for (const c of [...captures, micTest, wizCapture]) c?.setSensitivity(settings.micSensitivity);
+  }
   if (micChanged && listening) await restartCaptures();
+}
+
+// ── 마이크별 교사 목소리 크기 (먼 잡담을 거르는 기준) ───────────
+
+const micKey = (deviceId: string) => deviceId || 'default';
+
+function voiceLevelFor(deviceId: string): number | null {
+  return settings.micVoiceLevels[micKey(deviceId)] ?? null;
+}
+
+const pendingVoice = new Map<string, number>();
+const flushVoiceLevels = debounce(() => {
+  if (pendingVoice.size === 0) return;
+  const next = { ...settings.micVoiceLevels };
+  // 최근에 쓴 마이크가 뒤로 가게 (설정에는 10개까지만 남는다)
+  for (const [key, db] of pendingVoice) {
+    delete next[key];
+    next[key] = db;
+  }
+  pendingVoice.clear();
+  void save({ micVoiceLevels: next });
+}, 5_000);
+
+function rememberVoiceLevel(deviceId: string, db: number): void {
+  pendingVoice.set(micKey(deviceId), Math.round(db * 10) / 10);
+  flushVoiceLevels();
 }
 
 function debounce<A extends unknown[]>(fn: (...args: A) => void, ms: number) {
@@ -153,6 +186,7 @@ function render(): void {
   renderLanguages();
   renderOverlaySettings();
   setRadio('micMode', settings.teacherMicMode);
+  setRadio('micSensitivity', settings.micSensitivity);
   setRadio('translator', settings.translator);
   setRadio('latency', settings.latencyMode);
   setRadio('modelPref', settings.modelPreference);
@@ -303,7 +337,7 @@ function renderLive(status: LiveStatus): void {
 
 function renderLatency(ms: number | null): void {
   const live = liveStatus?.state === 'on' ? 'Live · ' : '';
-  const text = listening && ms !== null ? `${live}자막이 말 끝나고 약 ${(ms / 1000).toFixed(1)}초 뒤 나와요` : '';
+  const text = listening && ms !== null ? `${live}말이 끝나고 약 ${(ms / 1000).toFixed(1)}초 뒤 번역이 보여요` : '';
   $('topLatency').textContent = text;
   if (listening) $('heroSub').textContent = text || '말하면 몇 초 안에 자막이 떠요. 자막 창 위에 마우스를 올리면 멈출 수 있어요.';
 }
@@ -361,6 +395,12 @@ function captionCard(c: Caption): HTMLElement {
 }
 
 function addCaption(c: Caption): void {
+  if (c.removed) {
+    // 받는 중에 보여줬지만 잡음으로 판단된 자막
+    shown.get(c.id)?.remove();
+    shown.delete(c.id);
+    return;
+  }
   const log = $('log');
   log.querySelector('.empty-state')?.remove();
   const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 60;
@@ -453,34 +493,75 @@ function renderReady(): void {
 // ── 소리 크기 막대 ─────────────────────────────────────────────
 
 const BAR_COUNT = 24;
+/** 이 시간 안에 말소리를 받았으면 '말하는 중'으로 칠한다 */
+const SPEAKING_HOLD_MS = 200;
 
-function makeBars(id: string): HTMLElement[] {
+/** 소리 크기 막대: 말소리로 받은 막대는 초록, 문턱 선(gate)이 있으면 그 위로 올라온 말소리만 보낸다 */
+interface LevelView {
+  bars: HTMLElement[];
+  history: { v: number; on: boolean }[];
+  gate: HTMLElement | null;
+}
+
+function makeBars(id: string, withGate = false): LevelView {
   const box = $(id);
   const bars = Array.from({ length: BAR_COUNT }, () => el('i'));
   box.replaceChildren(...bars);
-  return bars;
+  let gate: HTMLElement | null = null;
+  if (withGate) {
+    gate = el('s', 'gate hidden'); // 마이크를 여는 동안만 보인다
+    gate.title = '이 선 위로 올라온 말소리만 자막으로 보내요';
+    box.append(gate);
+    box.classList.add('with-gate');
+  }
+  return { bars, history: [], gate };
 }
+
+const levelValue = (db: number) => Math.max(0, Math.min(1, (db + 65) / 50));
 
 /** dB 를 막대 높이로. 오래된 값이 왼쪽으로 흘러가게 그린다 */
-function pushLevel(bars: HTMLElement[], history: number[], db: number): void {
-  history.push(Math.max(0, Math.min(1, (db + 65) / 50)));
-  while (history.length > bars.length) history.shift();
-  bars.forEach((b, i) => {
-    const v = history[i] ?? 0;
-    b.style.height = `${Math.round(8 + v * 92)}%`;
+function pushLevel(view: LevelView, db: number, speaking = false, gateDb?: number): void {
+  view.history.push({ v: levelValue(db), on: speaking });
+  while (view.history.length > view.bars.length) view.history.shift();
+  view.bars.forEach((b, i) => {
+    const h = view.history[i];
+    b.style.height = `${Math.round(8 + (h?.v ?? 0) * 92)}%`;
+    b.classList.toggle('on', Boolean(h?.on));
   });
+  if (view.gate && gateDb !== undefined) {
+    view.gate.style.bottom = `${8 + levelValue(gateDb) * 92}%`;
+    view.gate.classList.remove('hidden');
+  }
 }
 
-let heroBars: HTMLElement[] = [];
-const heroHistory: number[] = [];
+/** 마이크를 닫으면 막대를 비우고 문턱 선을 숨긴다 */
+function clearLevel(view: LevelView | null): void {
+  if (!view) return;
+  view.history = [];
+  view.bars.forEach((b) => {
+    b.style.height = '8%';
+    b.classList.remove('on');
+  });
+  view.gate?.classList.add('hidden');
+}
+
+let hero: LevelView | null = null;
 let frameCount = 0;
 
 function meterUpdate(): void {
   const width = (db: number) => `${Math.max(0, Math.min(100, ((db + 70) / 60) * 100))}%`;
-  $('meterTeacher').style.width = width(levels.teacher);
-  $('meterStudent').style.width = width(levels.student);
+  const now = performance.now();
+  for (const m of ['teacher', 'student'] as const) {
+    const id = m === 'teacher' ? 'meterTeacher' : 'meterStudent';
+    $(id).style.width = width(levels[m]);
+    $(id).classList.toggle('speaking', now - speakingAt[m] < SPEAKING_HOLD_MS);
+    const gate = $(`${id}Gate`);
+    gate.style.left = width(gates[m]);
+    gate.classList.toggle('hidden', !listening);
+  }
   // 수업 화면의 큰 막대는 초당 15번쯤만 옮긴다
-  if (++frameCount % 4 === 0) pushLevel(heroBars, heroHistory, listening ? Math.max(levels.teacher, levels.student) : -90);
+  const speaking = listening && now - Math.max(speakingAt.teacher, speakingAt.student) < SPEAKING_HOLD_MS;
+  if (hero && ++frameCount % 4 === 0) pushLevel(hero, listening ? Math.max(levels.teacher, levels.student) : -90, speaking);
   levels.teacher -= 3;
   levels.student -= 3;
   requestAnimationFrame(meterUpdate);
@@ -510,12 +591,25 @@ async function startCaptures(): Promise<void> {
   ];
   if (studentMic && studentMic !== teacherMic) specs.push({ deviceId: studentMic, channel: 'student', meter: 'student' });
   for (const spec of specs) {
+    let warmAt = 0;
     const capture = new MicCapture({
       deviceId: spec.deviceId,
-      onSegment: (pcm, utterance) => api.sendSegment(spec.channel, pcm, utterance),
-      onLevel: (db) => {
+      onSegment: (pcm, info) => api.sendSegment(spec.channel, pcm, info),
+      onLevel: (db, speaking, gate) => {
         levels[spec.meter] = Math.max(levels[spec.meter], db);
+        gates[spec.meter] = gate;
+        if (!speaking) return;
+        const now = performance.now();
+        speakingAt[spec.meter] = now;
+        // 말하는 동안 1초마다 알려 연결을 미리 열어 둔다 (말이 끝나면 바로 보내도록)
+        if (now - warmAt >= 1_000) {
+          warmAt = now;
+          api.noteSpeaking(spec.channel);
+        }
       },
+      sensitivity: settings.micSensitivity,
+      voiceDb: voiceLevelFor(spec.deviceId),
+      onVoiceLevel: (db) => rememberVoiceLevel(spec.deviceId, db),
       // Live 모드면 말하는 동안 소리를 바로 보낸다 (설정을 수업 중에 바꿔도 따라간다)
       stream: {
         audio: (utterance, pcm) => {
@@ -526,8 +620,12 @@ async function startCaptures(): Promise<void> {
         },
       },
     });
+    capture.setTuning(settings.latencyMode, pressure);
     await capture.start();
     captures.push(capture);
+    if (capture.fallback) {
+      note('warn', '말소리 판별 모델을 불러오지 못해 간단한 방식으로 말소리를 구분합니다. 잡음이 자막으로 나올 수 있어요. 프로그램을 다시 설치해 주세요.');
+    }
   }
   renderQuota(await api.getQuota());
 }
@@ -837,8 +935,7 @@ const WIZ_STEPS = 5;
 let wizStep = 0;
 let wizKeyOk = false;
 let wizCapture: MicCapture | null = null;
-let wizBars: HTMLElement[] = [];
-const wizHistory: number[] = [];
+let wizView: LevelView | null = null;
 
 function openWizard(step = 0): void {
   wizKeyOk = hasGeminiKey;
@@ -911,10 +1008,21 @@ async function startWizMic(): Promise<void> {
     $('wizMicNote').textContent = '수업 중에는 마이크 시험을 건너뜁니다.';
     return;
   }
+  let heard = false;
+  const deviceId = settings.teacherMicId;
   wizCapture = new MicCapture({
-    deviceId: settings.teacherMicId,
+    deviceId,
     onSegment: () => undefined, // 시험 중에는 아무것도 보내지 않는다
-    onLevel: (db) => pushLevel(wizBars, wizHistory, db),
+    onLevel: (db, speaking, gate) => {
+      if (wizView) pushLevel(wizView, db, speaking, gate);
+      if (speaking && !heard) {
+        heard = true;
+        $('wizMicNote').textContent = '잘 들려요 ✓ 초록 막대가 선 위로 올라오면 자막으로 보내는 말소리예요.';
+      }
+    },
+    sensitivity: settings.micSensitivity,
+    // 처음부터 다시 배운다: 이번에 말한 목소리 크기를 이 마이크의 기준으로 기억한다
+    onVoiceLevel: (db) => rememberVoiceLevel(deviceId, db),
   });
   try {
     await wizCapture.start();
@@ -929,10 +1037,11 @@ async function stopWizMic(): Promise<void> {
   const c = wizCapture;
   wizCapture = null;
   if (c) await c.stop();
+  clearLevel(wizView);
 }
 
 function bindWizard(): void {
-  wizBars = makeBars('wizLevel');
+  wizView = makeBars('wizLevel', true);
   $<HTMLInputElement>('wizConsent').addEventListener('change', (e) => {
     void save({ consentAcknowledged: (e.target as HTMLInputElement).checked });
     wizRender();
@@ -983,23 +1092,38 @@ function bindWizard(): void {
 // ── 마이크 시험 (마이크 화면) ──────────────────────────────────
 
 let micTest: MicCapture | null = null;
-let micTestBars: HTMLElement[] = [];
-const micTestHistory: number[] = [];
+let micTestView: LevelView | null = null;
 let micTestPeak = -90;
+/** 시험하는 동안 말소리로 받은 횟수 (0.032초 단위) */
+let micTestSpeech = 0;
+
+/** 마이크 시험 결과 문구 */
+function micTestResult(voiceDb: number | null): string {
+  if (micTestSpeech === 0) {
+    return micTestPeak > -45
+      ? '소리는 들리지만 말소리로 잡히지 않았어요. 마이크 가까이에서 평소 목소리로 다시 말해 보세요.'
+      : '소리가 거의 안 들려요. 마이크 연결과 Windows 마이크 권한을 확인해 보세요.';
+  }
+  if (voiceDb === null) return '잘 들려요 ✓ 한 문장을 조금 더 길게 말하면 목소리 크기를 기억해 둡니다.';
+  if (voiceDb < -48) return "들리긴 하지만 목소리가 작게 들려요. 마이크를 가까이 하거나 '작은 목소리도'를 골라 보세요.";
+  return '잘 들려요 ✓ 이 마이크로 들린 목소리 크기를 기억했어요. 이보다 한참 작은 소리(멀리서 떠드는 소리)는 자막으로 보내지 않아요.';
+}
 
 async function stopMicTest(): Promise<void> {
   const c = micTest;
   micTest = null;
   if (c) await c.stop();
+  clearLevel(micTestView);
   $('micTest').textContent = '마이크 시험하기';
 }
 
 function bindMicTest(): void {
-  micTestBars = makeBars('micTestLevel');
+  micTestView = makeBars('micTestLevel', true);
   $('micTest').addEventListener('click', async () => {
     if (micTest) {
+      const voiceDb = micTest.voiceLevel();
       await stopMicTest();
-      $('micTestNote').textContent = micTestPeak > -45 ? '잘 들려요 ✓' : '소리가 작게 들려요. 마이크를 가까이 하거나 다른 마이크를 골라 보세요.';
+      $('micTestNote').textContent = micTestResult(voiceDb);
       return;
     }
     if (listening) {
@@ -1007,18 +1131,24 @@ function bindMicTest(): void {
       return;
     }
     micTestPeak = -90;
+    micTestSpeech = 0;
+    const deviceId = settings.teacherMicId;
     micTest = new MicCapture({
-      deviceId: settings.teacherMicId,
+      deviceId,
       onSegment: () => undefined,
-      onLevel: (db) => {
+      onLevel: (db, speaking, gate) => {
         micTestPeak = Math.max(micTestPeak, db);
-        pushLevel(micTestBars, micTestHistory, db);
+        if (speaking) micTestSpeech++;
+        if (micTestView) pushLevel(micTestView, db, speaking, gate);
       },
+      sensitivity: settings.micSensitivity,
+      // 처음부터 다시 배운다: 이번에 말한 목소리 크기를 이 마이크의 기준으로 기억한다
+      onVoiceLevel: (db) => rememberVoiceLevel(deviceId, db),
     });
     try {
       await micTest.start();
       $('micTest').textContent = '시험 끝내기';
-      $('micTestNote').textContent = '아무 말이나 해 보세요.';
+      $('micTestNote').textContent = '평소 수업할 때처럼 한두 문장 말해 보세요. 초록 막대가 선 위로 올라오면 자막으로 보내는 말소리예요.';
     } catch (error) {
       micTest = null;
       $('micTestNote').textContent = `마이크를 열지 못했어요 (${String(error)})`;
@@ -1049,6 +1179,7 @@ function bind(): void {
   const radios = (name: string, fn: (value: string) => void) =>
     document.querySelectorAll<HTMLInputElement>(`input[name="${name}"]`).forEach((r) => r.addEventListener('change', () => fn(r.value)));
   radios('micMode', (v) => void save({ teacherMicMode: v as Settings['teacherMicMode'] }));
+  radios('micSensitivity', (v) => void save({ micSensitivity: v as MicSensitivity }));
   radios('translator', (v) => void save({ translator: v as Settings['translator'] }));
   radios('latency', (v) => void save({ latencyMode: v as LatencyMode }));
   radios('modelPref', (v) => void save({ modelPreference: v as Settings['modelPreference'] }));
@@ -1166,7 +1297,7 @@ function bind(): void {
 async function init(): Promise<void> {
   settings = await api.getSettings();
   displays = await api.getDisplays();
-  heroBars = makeBars('heroLevel');
+  hero = makeBars('heroLevel');
   bind();
   await renderMics();
   render();

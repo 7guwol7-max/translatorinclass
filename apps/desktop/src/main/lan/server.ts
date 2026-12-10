@@ -102,8 +102,13 @@ export class StudentLinkServer {
     return `http://127.0.0.1:${this.port}/s/${this.token}/`;
   }
 
-  /** 받는 중인 자막(final=false)도 보내고, 같은 id 가 다시 오면 기록을 바꿔 둔다 */
+  /** 받는 중인 자막(final=false)도 보내고, 같은 id 가 다시 오면 기록을 바꿔 둔다. removed 면 기록에서 빼고 지우라고 알린다 */
   broadcast(caption: Caption): void {
+    if (caption.removed) {
+      this.history = this.history.filter((c) => c.id !== caption.id);
+      this.writeAll(sse('remove', { id: caption.id }));
+      return;
+    }
     const slim = {
       id: caption.id,
       seq: caption.seq,

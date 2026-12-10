@@ -25,7 +25,8 @@ export const GEMINI_SYSTEM_INSTRUCTION = [
   'Korean drops subjects and objects; fill them in naturally from context instead of translating literally. Translate Korean fillers (음, 자, 그러니까) only if they carry meaning.',
   'Keep terms consistent with the previous sentences and the glossary.',
   'Speech is cut at pauses, so a clip may be only part of a sentence. Translate such a fragment naturally without inventing the missing part, and set complete to false.',
-  'If the clip has no intelligible speech (silence, noise, coughing, music), return an empty lang, an empty transcript and no translations.',
+  'Transcribe only the main speaker, who talks clearly and close to the microphone (the teacher, or a student answering). Ignore distant voices, background chatter, murmuring, whispering, laughter, coughing, chairs, music and other noise.',
+  'If the clip has no clear speech from the main speaker (only silence, noise or background chatter), return an empty lang, an empty transcript and no translations. Never guess, and never write video sign-offs such as "Thank you for watching" or subtitle credits.',
 ].join('\n');
 
 /** 언어별 교실 말투 (학생에게 말할 때) */
@@ -84,7 +85,7 @@ export function buildSegmentPrompt(input: SegmentPromptInput): string {
     for (const g of glossary) lines.push(`- ${g}`);
   }
   if (input.context.length > 0) {
-    lines.push('Previous sentences and their translations, for context and consistent wording only. Do not transcribe or translate them again:');
+    lines.push('Previous sentences and their translations, for context and consistent wording only. They are not part of this clip: do not transcribe or translate them again unless the speaker actually says them again:');
     for (const c of input.context) lines.push(`- ${c}`);
   }
   return lines.join('\n');

@@ -195,7 +195,7 @@ describe('Pipeline', () => {
     expect(times).toHaveLength(2);
     expect(times[1] - times[0]).toBeGreaterThanOrEqual(20_000);
     expect(captions).toHaveLength(1);
-    expect(statuses.some((s) => s.text.includes('20초'))).toBe(true);
+    expect(statuses.some((s) => s.text.includes('분당 요청 한도') && s.text.includes('20초'))).toBe(true);
     expect(quota.used(DEFAULT_SETTINGS.geminiModel)).toBe(1); // 429 는 사용량에 안 잡힘
   });
 
@@ -243,6 +243,17 @@ describe('Pipeline', () => {
     await vi.runAllTimersAsync();
     expect(n).toBe(2);
     expect(captions[0].transcript).toBe('back');
+  });
+
+  it('모든 모델이 서버 오류로 쉬는 동안은 분당 한도가 아니라 연결 문제라고 알린다', async () => {
+    const { pipeline, statuses } = setup({}, async () => { throw new ProviderError('server', 'Gemini 서버가 일시적으로 응답하지 않습니다'); });
+    pipeline.enqueue('teacher', second(1));
+    await vi.advanceTimersByTimeAsync(100);
+    pipeline.enqueue('teacher', second(1));
+    await vi.advanceTimersByTimeAsync(100);
+    const texts = statuses.map((s) => s.text);
+    expect(texts.some((t) => t.includes('잠시 연결되지 않아 30초 뒤'))).toBe(true);
+    expect(texts.some((t) => t.includes('분당 요청 한도'))).toBe(false);
   });
 
   it('말소리가 없으면 자막을 내지 않지만 사용량에는 잡힌다', async () => {
@@ -390,5 +401,171 @@ describe('classifyGeminiError', () => {
     expect(classifyGeminiError({ status: 400, message: 'API key not valid. Please pass a valid API key.' }).kind).toBe('auth');
     expect(classifyGeminiError({ status: 404, message: 'models/x is not found' }).kind).toBe('model_not_found');
     expect(classifyGeminiError(new TypeError('fetch failed')).kind).toBe('network');
+  });
+});
+
+describe('Pipeline 잡음 거르기', () => {
+  it('영상 끝인사·군말 같은 지어낸 받아쓰기는 자막으로 내지 않는다', async () => {
+    const replies: SegmentResult[] = [
+      { lang: 'ko', transcript: '시청해 주셔서 감사합니다.', translations: { vi: 'Cảm ơn đã xem' } },
+      { lang: 'ko', transcript: '음...', translations: { vi: 'Ừm' } },
+      { lang: '', transcript: '', translations: {} },
+      { lang: 'ko', transcript: '[음악]', translations: {} },
+      { lang: 'ko', transcript: '자, 시작합시다.', translations: { vi: 'Nào, bắt đầu thôi.' } },
+    ];
+    let n = 0;
+    const { pipeline, captions } = setup({}, async () => replies[n++]);
+    for (let i = 0; i < replies.length; i++) {
+      pipeline.enqueue('teacher', second(2));
+      await vi.runAllTimersAsync();
+    }
+    expect(captions.map((c) => c.transcript)).toEqual(['자, 시작합시다.']);
+  });
+
+  it('자동 채널에서 잡음이면 언어를 다시 묻지 않는다 (요청 낭비 없음)', async () => {
+    const { pipeline, captions, calls } = setup({}, async (model, wav, prompt) => {
+      calls.push({ model, prompt, wavBytes: wav.length });
+      return { lang: 'ko', transcript: 'Thank you for watching!', translations: {} };
+    });
+    pipeline.enqueue('auto', second(2));
+    await vi.runAllTimersAsync();
+    expect(calls).toHaveLength(1);
+    expect(captions).toHaveLength(0);
+  });
+
+  it('말소리 길이에 비해 너무 긴 받아쓰기는 버린다', async () => {
+    const long = '오늘은 식물이 햇빛으로 양분을 만드는 과정을 배워요';
+    const { pipeline, captions } = setup({}, async () => ({ lang: 'ko', transcript: long, translations: { vi: 'x' } }));
+    pipeline.enqueue('teacher', second(3), undefined, { speechSec: 0.4 });
+    await vi.runAllTimersAsync();
+    expect(captions).toHaveLength(0);
+    pipeline.enqueue('teacher', second(3), undefined, { speechSec: 2.5 });
+    await vi.runAllTimersAsync();
+    expect(captions.map((c) => c.transcript)).toEqual([long]);
+  });
+
+  it('군말뿐인 받는 중 자막은 보여주지 않고, 뜻 있는 말이 나오면 보여준다', async () => {
+    const { pipeline, captions } = setup({}, async (_m, _w, _p, onPartial) => {
+      onPartial?.({ lang: 'ko', transcript: '음', translations: {} });
+      vi.setSystemTime(Date.now() + 200);
+      onPartial?.({ lang: 'ko', transcript: '음 오늘은', translations: {} });
+      vi.setSystemTime(Date.now() + 200);
+      return { lang: 'ko', transcript: '음 오늘은 광합성', translations: { vi: 'Hôm nay quang hợp' } };
+    });
+    pipeline.enqueue('teacher', second(2));
+    await vi.runAllTimersAsync();
+    expect(captions.map((c) => [c.final, c.transcript])).toEqual([
+      [false, '음 오늘은'],
+      [true, '음 오늘은 광합성'],
+    ]);
+  });
+
+  it('받는 중에 보여준 자막이 끝에 지어낸 글로 판단되면 지운다', async () => {
+    const { pipeline, captions } = setup({}, async (_m, _w, _p, onPartial) => {
+      onPartial?.({ lang: 'ko', transcript: '오늘', translations: {} });
+      vi.setSystemTime(Date.now() + 200);
+      return { lang: 'ko', transcript: '오늘 시청해 주셔서 감사합니다', translations: {} };
+    });
+    pipeline.enqueue('teacher', second(2));
+    await vi.runAllTimersAsync();
+    expect(captions).toHaveLength(2);
+    expect(captions[0]).toMatchObject({ final: false, transcript: '오늘' });
+    expect(captions[1]).toMatchObject({ id: captions[0].id, removed: true, final: true });
+  });
+
+  it('이어받던 앞 문장 자리는 잡음이면 원래 문장으로 되돌리고, 다음 구간이 계속 이어받는다', async () => {
+    const prompts: string[] = [];
+    const { pipeline, captions } = setup({}, async (_m, _w, prompt, onPartial): Promise<SegmentResult> => {
+      prompts.push(prompt);
+      if (prompts.length === 1) return { lang: 'ko', transcript: '오늘은 식물이', translations: { vi: 'Hôm nay cây' }, complete: false };
+      if (prompts.length === 2) {
+        onPartial?.({ lang: 'ko', transcript: '햇빛', translations: {} });
+        vi.setSystemTime(Date.now() + 200);
+        return { lang: 'ko', transcript: 'MBC 뉴스 이덕영입니다.', translations: {} };
+      }
+      return { lang: 'ko', transcript: '햇빛으로 양분을 만들어요.', translations: { vi: 'Cây tạo chất dinh dưỡng.' }, complete: true };
+    });
+    for (let i = 0; i < 3; i++) {
+      pipeline.enqueue('teacher', second(2));
+      await vi.runAllTimersAsync();
+    }
+    const first = captions[0];
+    expect(captions[1]).toMatchObject({ id: first.id, final: false, transcript: '오늘은 식물이 햇빛' });
+    expect(captions[2]).toMatchObject({ id: first.id, final: true, transcript: '오늘은 식물이', translations: { vi: 'Hôm nay cây' } });
+    expect(captions.some((c) => c.removed)).toBe(false);
+    expect(prompts[2]).toContain('«오늘은 식물이»'); // 잡음 뒤에도 이어받는다
+    expect(captions.at(-1)).toMatchObject({ id: first.id, final: true, transcript: '오늘은 식물이 햇빛으로 양분을 만들어요.' });
+  });
+
+  it('짧은 소리에 앞 문장을 그대로 되풀이한 받아쓰기는 버린다', async () => {
+    const sentence = '오늘은 식물이 햇빛으로 양분을 만드는 과정을 배워요.';
+    const { pipeline, captions } = setup({}, async () => ({ lang: 'ko', transcript: sentence, translations: { vi: 'x' } }));
+    pipeline.enqueue('teacher', second(4), undefined, { speechSec: 3.5 });
+    await vi.runAllTimersAsync();
+    pipeline.enqueue('teacher', second(2), undefined, { speechSec: 1.2 });
+    await vi.runAllTimersAsync();
+    expect(captions.filter((c) => c.final)).toHaveLength(1);
+  });
+
+  it('자막 지연은 실제 말 끝부터, 번역이 처음 보인 때까지 잰다', async () => {
+    const { pipeline, captions } = setup({}, async (_m, _w, _p, onPartial) => {
+      vi.setSystemTime(Date.now() + 600);
+      onPartial?.({ lang: 'ko', transcript: '오늘은', translations: {} });
+      vi.setSystemTime(Date.now() + 300);
+      onPartial?.({ lang: 'ko', transcript: '오늘은 광합성을 배워요', translations: { vi: 'Hôm nay' } });
+      vi.setSystemTime(Date.now() + 500);
+      return { lang: 'ko', transcript: '오늘은 광합성을 배워요', translations: { vi: 'Hôm nay học quang hợp' } };
+    });
+    pipeline.enqueue('teacher', second(2), undefined, { speechSec: 1.8, endedAgoMs: 300 });
+    await vi.runAllTimersAsync();
+    expect(captions.at(-1)?.latencyMs).toBe(300 + 600 + 300 + 500);
+    expect(pipeline.quotaStatus().recentLatencyMs).toBe(300 + 600 + 300);
+  });
+
+  it('대기열이 밀려도 절약 모드(긴 구간)로 바꾸지 않는다', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const { pipeline } = setup({}, async () => {
+      await gate;
+      return { lang: 'ko', transcript: 'x', translations: {} };
+    });
+    for (let i = 0; i < 6; i++) pipeline.enqueue('teacher', second(1));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pipeline.quotaStatus().queued).toBeGreaterThanOrEqual(3);
+    expect(pipeline.quotaStatus().pressure).toBe('normal');
+    release();
+    await vi.runAllTimersAsync();
+  });
+
+  it('말하는 동안 연결이 3초 넘게 쉬었으면 한 번 미리 연다', async () => {
+    const warmed: string[] = [];
+    const settings: Settings = { ...DEFAULT_SETTINGS, requestsPerMinute: 60, dailyRequestLimit: 100, hedgeRequests: false };
+    const quota = new QuotaTracker(memoryStore(), () => ({ daily: 100, perMinute: 60 }));
+    const pipeline = new Pipeline({
+      getSettings: () => settings,
+      transcribe: async () => ({ lang: 'ko', transcript: '네', translations: {} }),
+      getTranslator: () => null,
+      quota,
+      pool: makePool(quota, [settings.geminiModel]),
+      onCaption: () => undefined,
+      onStatus: () => undefined,
+      onQuota: () => undefined,
+      onFatal: () => undefined,
+      warmUp: (m) => warmed.push(m),
+    });
+    pipeline.speaking();
+    pipeline.speaking();
+    expect(warmed).toEqual([settings.geminiModel]); // 처음 한 번만
+    vi.setSystemTime(Date.now() + 1_000);
+    pipeline.speaking();
+    expect(warmed).toHaveLength(1);
+    pipeline.enqueue('teacher', second(1));
+    await vi.runAllTimersAsync();
+    vi.setSystemTime(Date.now() + 2_000);
+    pipeline.speaking(); // 방금 요청을 보냈으니 연결이 살아 있다
+    expect(warmed).toHaveLength(1);
+    vi.setSystemTime(Date.now() + 1_500);
+    pipeline.speaking();
+    expect(warmed).toHaveLength(2);
   });
 });

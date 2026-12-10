@@ -63,6 +63,11 @@ function render(): void {
 }
 
 function show(c: Caption): void {
+  if (c.removed) {
+    // 받는 중에 보여줬지만 잡음으로 판단된 자막
+    if (captions.delete(c.id)) render();
+    return;
+  }
   captions.set(c.id, c);
   // 오래된 자막은 지운다
   const keep = new Set([...captions.values()].sort((a, b) => b.seq - a.seq).slice(0, SHOWN + 2).map((x) => x.id));

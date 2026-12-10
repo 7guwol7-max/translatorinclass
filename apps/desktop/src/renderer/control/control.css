@@ -95,6 +95,11 @@ kbd { display: inline-block; min-width: 20px; padding: 0 5px; border: 1px solid 
 .meter svg { width: 15px; height: 15px; }
 .meter i, .quota i { display: block; width: 72px; height: 6px; border-radius: 3px; background: var(--surface-2); border: 1px solid var(--border); overflow: hidden; }
 .meter i b, .quota i b { display: block; height: 100%; width: 0; border-radius: 3px; background: var(--meter); transition: width 60ms linear; }
+.meter i { position: relative; }
+.meter i b { background: var(--muted); opacity: 0.55; }
+.meter i b.speaking { background: var(--meter); opacity: 1; }
+/* 말소리로 받는 문턱 */
+.meter i s { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--text-2); opacity: 0.7; }
 
 .top-sub { color: var(--muted); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .quota { margin-left: auto; flex: none; width: 230px; display: flex; flex-direction: column; gap: 5px; padding: 6px 10px; border: 1px solid transparent; border-radius: 12px; background: none; cursor: pointer; text-align: left; }
@@ -325,7 +330,13 @@ input[type="search"] { width: 100%; height: 40px; padding: 0 12px; border: 1px s
 .hero-text p { margin: 6px 0 12px; color: var(--text-2); }
 .level-bars { display: flex; align-items: center; gap: 3px; height: 34px; max-width: 320px; }
 .level-bars i { flex: 1; min-width: 3px; height: 8%; border-radius: 3px; background: var(--primary); opacity: 0.75; transition: height 80ms linear; }
-.hero.on .level-bars i { background: var(--success); }
+.hero.on .level-bars i { background: var(--muted); opacity: 0.5; }
+.level-bars i.on, .hero.on .level-bars i.on { background: var(--success); opacity: 1; }
+/* 문턱 선이 있는 막대: 아래에서 위로 자라고, 선 위로 올라온 초록 막대만 자막으로 보낸다 */
+.level-bars.with-gate { position: relative; align-items: flex-end; }
+.level-bars.with-gate i { background: var(--muted); opacity: 0.5; }
+.level-bars.with-gate i.on { background: var(--success); opacity: 1; }
+.level-bars .gate { position: absolute; left: 0; right: 0; bottom: 8%; height: 0; border-top: 2px dashed var(--warn); pointer-events: none; transition: bottom 200ms ease; }
 .level-bars.small { height: 24px; max-width: 220px; }
 .hero-quick { display: flex; flex-direction: column; gap: 8px; }
 .quick { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); cursor: pointer; text-align: left; transition: border-color 120ms, box-shadow 120ms; }

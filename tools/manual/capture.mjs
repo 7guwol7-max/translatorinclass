@@ -1,5 +1,6 @@
 // 사용설명서 그림: 빌드한 실제 화면(apps/desktop/dist)을 Chromium 으로 띄워 찍는다.
-// window.api 는 예시 데이터를 돌려주는 가짜로 바꿔 끼우고, 가짜 마이크로 소리 막대를 움직인다.
+// window.api 는 예시 데이터를 돌려주는 가짜로 바꿔 끼우고, 가짜 마이크에 한국어 말소리 파일을 되풀이해 넣어
+// 말소리 판별 모델이 실제로 '말소리'로 잡은 초록 막대가 보이게 한다.
 // 누를 곳에는 빨간 번호를 붙인다 (설명서 본문의 ①②③ 과 같은 번호).
 //
 // 사용: cd apps/desktop && npm run build && cd ../.. && node tools/manual/capture.mjs
@@ -17,6 +18,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const RENDERER = path.join(ROOT, 'apps/desktop/dist/renderer');
 const STAGE = path.join(ROOT, 'tools/manual/stage');
 const OUT = path.join(ROOT, 'docs/manual/img');
+const SPEECH = path.join(ROOT, 'apps/desktop/test/fixtures/speech-ko.wav'); // 가짜 마이크로 되풀이할 말소리
+const VERSION = JSON.parse(await readFile(path.join(ROOT, 'apps/desktop/package.json'), 'utf8')).version;
 const SCALE = 1.5;
 
 // ── 예시 데이터 ──────────────────────────────────────────────────
@@ -30,6 +33,7 @@ const SETTINGS = {
   translator: 'gemini', claudeModel: 'claude-opus-5-5',
   studentLanguages: ['vi', 'zh', 'ru'], overlayLanguages: ['vi', 'zh', 'ru'], showKoreanOnOverlay: true,
   teacherMicId: '', studentMicId: '', teacherMicMode: 'auto',
+  micSensitivity: 'normal', micVoiceLevels: { default: -16 }, // 마이크 시험에서 기억한 목소리 크기 (기본 마이크)
   dailyRequestLimit: 500, requestsPerMinute: 15,
   glossary: '광합성 = photosynthesis = quang hợp = 光合作用\n엽록체 = chloroplast = lục lạp = 叶绿体\n이산화 탄소 = carbon dioxide = khí cacbonic = 二氧化碳\n양분 = nutrients = chất dinh dưỡng = 养分',
   overlayFontSize: 30, overlayBounds: null, overlayAnchor: 'bottom-center', overlayDisplayId: null,
@@ -53,6 +57,7 @@ function quota(extra = {}) {
 }
 
 const BASE = {
+  version: VERSION,
   settings: SETTINGS,
   keys: { gemini: 'AIza…7Qx4', claude: null, aihub: null },
   quota: quota(),
@@ -77,7 +82,7 @@ const BASE = {
 
 const CAPTIONS = [
   {
-    id: 'c1', seq: 1, ts: Date.parse('2026-10-25T00:31:05Z'), speaker: 'teacher', lang: 'ko', final: true, latencyMs: 600,
+    id: 'c1', seq: 1, ts: Date.parse('2026-10-25T00:31:05Z'), speaker: 'teacher', lang: 'ko', final: true, latencyMs: 1100,
     transcript: '자, 오늘은 식물이 햇빛으로 양분을 만드는 광합성에 대해 배워 볼 거예요.',
     translations: {
       vi: 'Nào các em, hôm nay chúng ta sẽ học về quang hợp, quá trình cây dùng ánh nắng để tạo ra chất dinh dưỡng.',
@@ -86,7 +91,7 @@ const CAPTIONS = [
     },
   },
   {
-    id: 'c2', seq: 2, ts: Date.parse('2026-10-25T00:31:12Z'), speaker: 'teacher', lang: 'ko', final: true, latencyMs: 400,
+    id: 'c2', seq: 2, ts: Date.parse('2026-10-25T00:31:12Z'), speaker: 'teacher', lang: 'ko', final: true, latencyMs: 900,
     transcript: '교과서 32쪽을 펴고, 그림을 같이 봅시다.',
     translations: {
       vi: 'Các em mở sách giáo khoa trang 32 và cùng xem hình nhé.',
@@ -95,7 +100,7 @@ const CAPTIONS = [
     },
   },
   {
-    id: 'c3', seq: 3, ts: Date.parse('2026-10-25T00:31:20Z'), speaker: 'student', lang: 'vi', final: true, latencyMs: 700,
+    id: 'c3', seq: 3, ts: Date.parse('2026-10-25T00:31:20Z'), speaker: 'student', lang: 'vi', final: true, latencyMs: 1300,
     transcript: 'Thưa cô, em không hiểu từ quang hợp nghĩa là gì ạ.',
     translations: { ko: '선생님, 광합성이라는 말이 무슨 뜻인지 모르겠어요.' },
   },
@@ -126,6 +131,7 @@ function installApi(state) {
     startSession: async () => ({ ok: true, message: '듣는 중' }),
     stopSession: async () => undefined,
     sendSegment: () => undefined,
+    noteSpeaking: () => undefined,
     sendAudio: () => undefined,
     endAudio: () => undefined,
     testLive: async () => state.testLive,
@@ -147,7 +153,7 @@ function installApi(state) {
     onOverlayMoveMode: on('move'),
     aihubSearch: async () => ({ ok: true, message: '', total: 0, items: [] }),
     aihubDetail: async () => ({ ok: false, message: '' }),
-    getVersion: async () => '0.6.2',
+    getVersion: async () => state.version,
     getOverlayReport: async () => '',
     getDisplays: async () => state.displays,
     onDisplays: on('displays'),
@@ -170,7 +176,7 @@ function installApi(state) {
   });
 }
 
-/** 누를 곳에 빨간 테두리와 번호 */
+/** 누를 곳에 빨간 테두리와 번호 (dx·dy: 번호가 글자를 가리지 않게 옮기기) */
 function addMarks(items) {
   for (const it of items) {
     // 여러 곳을 한 번호로 묶을 수도 있다 (예: A− A+)
@@ -190,9 +196,9 @@ function addMarks(items) {
     });
     const badge = document.createElement('div');
     badge.textContent = String(it.n);
-    const bx = it.right ? r.right + pad - 14 : r.left - pad - 14;
+    const bx = (it.right ? r.right + pad - 14 : r.left - pad - 14) + (it.dx ?? 0);
     Object.assign(badge.style, {
-      position: 'fixed', left: `${Math.max(2, bx)}px`, top: `${Math.max(2, r.top - pad - 14)}px`, width: '30px', height: '30px',
+      position: 'fixed', left: `${Math.max(2, bx)}px`, top: `${Math.max(2, r.top - pad - 14 + (it.dy ?? 0))}px`, width: '30px', height: '30px',
       borderRadius: '50%', background: '#e5484d', color: '#fff', font: '800 17px/30px Pretendard, sans-serif', textAlign: 'center',
       zIndex: '100000', boxShadow: '0 2px 6px rgba(0,0,0,.3)', pointerEvents: 'none',
     });
@@ -229,7 +235,9 @@ async function main() {
   await mkdir(OUT, { recursive: true });
   const server = await serve();
   const origin = `http://127.0.0.1:${server.address().port}`;
-  const browser = await chromium.launch({ args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', '--autoplay-policy=no-user-gesture-required'] });
+  const browser = await chromium.launch({
+    args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', `--use-file-for-fake-audio-capture=${SPEECH}`, '--autoplay-policy=no-user-gesture-required'],
+  });
 
   async function open(state, { width = 1180, height = 820, url = '/control/index.html' } = {}) {
     const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: SCALE, bypassCSP: true, locale: 'ko-KR', timezoneId: 'Asia/Seoul' });
@@ -295,8 +303,10 @@ async function main() {
     await page.reload();
     await page.waitForTimeout(600);
     for (let i = 0; i < 3; i++) await page.click('#wizNext');
-    await page.waitForTimeout(1800); // 가짜 마이크 소리로 막대가 움직이게
-    await shot(page, 'wizard-4-mic', { clip: '.wiz-card', marks: [{ sel: '#wizMic', n: 1 }, { sel: '.wiz-step[data-step="3"] .seg', n: 2 }, { sel: '#wizLevel', n: 3 }] });
+    // 말소리를 한 번 다 듣고 목소리 크기를 기억해 선(문턱)이 자리 잡을 때까지
+    await page.waitForFunction(() => document.getElementById('wizMicNote')?.textContent?.includes('잘 들려요'), null, { timeout: 15000 });
+    await page.waitForTimeout(4500);
+    await shot(page, 'wizard-4-mic', { clip: '.wiz-card', marks: [{ sel: '#wizMic', n: 1, dy: 12 }, { sel: '.wiz-step[data-step="3"] .seg', n: 2 }, { sel: ['#wizLevel', '#wizMicNote'], n: 3, dy: 10 }] });
     await page.reload();
     await page.waitForTimeout(600);
     for (let i = 0; i < 4; i++) await page.click('#wizNext');
@@ -312,21 +322,20 @@ async function main() {
     await done(s);
   }
 
-  // 3) 수업 화면: 듣는 중 (Live 모드)
+  // 3) 수업 화면: 듣는 중 (기본 방식)
   {
-    const state = clone(BASE);
-    state.settings.liveMode = true;
-    const s = await open(state);
+    const s = await open(clone(BASE));
     const { page } = s;
     await page.click('#bigStart');
     await page.waitForTimeout(1500);
     await page.evaluate((caps) => {
       for (const c of caps) window.__emit('caption', c);
-      window.__emit('live', { state: 'on', model: 'gemini-3.5-live-translate-preview', ready: 4, wanted: 4, message: '' });
     }, CAPTIONS);
-    await page.evaluate((q) => window.__emit('quota', q), quota({ recentLatencyMs: 600 }));
-    await page.waitForTimeout(700);
-    await shot(page, 'class-listening', { marks: [{ sel: '#bigStart', n: 1, pad: 8 }, { sel: '#topLatency', n: 2 }, { sel: '#log', n: 3, pad: -4 }] });
+    await page.evaluate((q) => window.__emit('quota', q), quota({ recentLatencyMs: 1200 }));
+    // 말하는 중(초록 막대)에 찍는다
+    await page.waitForFunction(() => document.querySelectorAll('#heroLevel i.on').length >= 8, null, { timeout: 15000 });
+    await page.waitForTimeout(300);
+    await shot(page, 'class-listening', { marks: [{ sel: '#bigStart', n: 1, pad: 8 }, { sel: '#topLatency', n: 2, dx: -9 }, { sel: '#heroLevel', n: 3, pad: 6 }, { sel: '#log', n: 4, pad: -4 }] });
     await done(s);
   }
 
@@ -373,9 +382,16 @@ async function main() {
   await pageShot('mic', 'page-mic', clone(BASE), {
     prepare: async (page) => {
       await page.click('#micTest');
-      await page.waitForTimeout(1500);
+      await page.waitForFunction(() => document.querySelectorAll('#micTestLevel i.on').length >= 6, null, { timeout: 15000 });
+      await page.waitForTimeout(300);
     },
-    marks: [{ sel: '#teacherMic', n: 1 }, { sel: '.page[data-page="mic"] .seg', n: 2 }, { sel: '#micTest', n: 3 }, { sel: '#studentMic', n: 4 }],
+    marks: [
+      { sel: '#teacherMic', n: 1, dy: 12 },
+      { sel: '.page[data-page="mic"] .card > .seg', n: 2 },
+      { sel: '.page[data-page="mic"] .field .seg', n: 3, dy: 12 },
+      { sel: '.page[data-page="mic"] .mic-test', n: 4 },
+      { sel: '#studentMic', n: 5, dy: 12 },
+    ],
   });
   await pageShot('glossary', 'page-glossary', clone(BASE), { marks: [{ sel: '#glossary', n: 1 }] });
   await pageShot('keys', 'page-keys', clone(BASE), {
