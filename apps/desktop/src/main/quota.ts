@@ -118,14 +118,16 @@ export class QuotaTracker {
     this.store.save(this.state);
   }
 
-  /** 이 모델에 다음 요청을 보내도 되는 가장 이른 시각.
-   *  일정 간격으로 띄우지 않고, 최근 60초 동안 보낸 수가 분당 한도보다 적으면 바로 보낸다. */
+  /** 이 모델에 다음 요청을 보내도 되는 가장 이른 시각 (막힌 게 없으면 0).
+   *  일정 간격으로 띄우지 않고, 최근 60초 동안 보낸 수가 분당 한도보다 적으면 바로 보낸다.
+   *  막힌 게 없을 때 '지금'을 돌려주면, 부른 쪽이 조금 앞서 읽은 시각과 비교해 1ms 차이로 '아직 못 보냄'이 된다
+   *  (실제 점검에서 가장 빠른 모델을 이렇게 가끔 건너뛰어 503만 내는 모델로 보내 자막이 12초 늦었다). */
   nextAllowedAt(model: string): number {
     const now = this.now();
     const list = (this.sent.get(model) ?? []).filter((t) => t > now - 60_000);
     this.sent.set(model, list);
     const perMinute = Math.max(1, this.limits(model).perMinute);
-    const windowFreeAt = list.length < perMinute ? now : list[list.length - perMinute] + 60_000;
+    const windowFreeAt = list.length < perMinute ? 0 : list[list.length - perMinute] + 60_000;
     return Math.max(windowFreeAt, this.backoffUntil.get(model) ?? 0);
   }
 
