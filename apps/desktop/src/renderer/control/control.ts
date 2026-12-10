@@ -649,8 +649,8 @@ async function startCaptures(): Promise<void> {
         audio: (utterance, pcm) => {
           if (settings.liveMode) api.sendAudio(spec.channel, utterance, pcm);
         },
-        end: (utterance) => {
-          if (settings.liveMode) api.endAudio(spec.channel, utterance);
+        end: (utterance, kept) => {
+          if (settings.liveMode) api.endAudio(spec.channel, utterance, kept);
         },
       },
     });

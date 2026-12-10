@@ -14,7 +14,7 @@ import {
 } from '../src/main/providers/gemini-live';
 import { LiveEngine } from '../src/main/live';
 import { ProviderError } from '../src/main/providers/errors';
-import type { CaptionSlot } from '../src/main/pipeline';
+import type { CaptionSlot, SegmentMeta } from '../src/main/pipeline';
 import { sanitizeSettings } from '../src/main/settings';
 import { DEFAULT_SETTINGS, type Caption, type Channel, type LiveStatus, type Settings, type StatusMessage } from '../src/shared/types';
 
@@ -244,7 +244,7 @@ function engineSetup(overrides: Partial<Settings> = {}, connect?: Connect) {
   const captions: Caption[] = [];
   const statuses: StatusMessage[] = [];
   const liveStatuses: LiveStatus[] = [];
-  const fallbacks: { channel: Channel; samples: number; slot?: CaptionSlot }[] = [];
+  const fallbacks: { channel: Channel; samples: number; slot?: CaptionSlot; meta?: SegmentMeta }[] = [];
   const latencies: number[] = [];
   let seq = 0;
   const engine = new LiveEngine({
@@ -257,7 +257,7 @@ function engineSetup(overrides: Partial<Settings> = {}, connect?: Connect) {
     onCaption: (c) => captions.push(c),
     onStatus: (m) => statuses.push(m),
     onLiveStatus: (s) => liveStatuses.push(s),
-    fallback: (channel, pcm, slot) => fallbacks.push({ channel, samples: pcm.length, slot }),
+    fallback: (channel, pcm, slot, meta) => fallbacks.push({ channel, samples: pcm.length, slot, meta }),
     nextSeq: () => seq++,
     noteLatency: (ms) => latencies.push(ms),
   });
@@ -359,6 +359,73 @@ describe('LiveEngine', () => {
     expect(t.finals()).toHaveLength(0);
     expect(t.fallbacks).toHaveLength(1);
     expect(t.fallbacks[0].slot?.id).toBe(t.captions[0].id);
+  });
+
+  it('화면이 버린 말(잡음·떠드는 소리): 띄운 자막을 지우고, 기존 방식으로도 넘기지 않는다', async () => {
+    const t = engineSetup({ studentLanguages: ['vi'] });
+    t.engine.start(['teacher']);
+    await vi.advanceTimersByTimeAsync(0);
+    t.speak('teacher', 3, 1);
+    t.conn('vi').h.onInput('하하 그거', 'ko', false);
+    t.conn('vi').h.onOutput('Haha cái đó', false);
+    await vi.advanceTimersByTimeAsync(150);
+    const shown = t.captions.at(-1)!;
+    expect(shown).toMatchObject({ final: false, transcript: '하하 그거' });
+    t.engine.end('teacher', 3, false);
+    expect(t.captions.at(-1)).toMatchObject({ id: shown.id, removed: true, final: true });
+    // 늦게 온 글자로 다시 띄우지 않는다
+    t.conn('vi').h.onOutput(' nữa', false);
+    t.conn('vi').h.onTurnEnd();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(t.captions.at(-1)).toMatchObject({ id: shown.id, removed: true });
+    expect(t.finals().filter((c) => !c.removed)).toHaveLength(0);
+    expect(t.fallbacks).toHaveLength(0);
+    expect(t.engine.status().state).toBe('on');
+  });
+
+  it('구간이 모두 확실하지 않으면(멀리서 들린 말일 수 있음) Live 자막을 거두고 같은 자리에서 기존 방식으로 확인한다', async () => {
+    const t = engineSetup({ studentLanguages: ['vi'] });
+    t.engine.start(['teacher']);
+    await vi.advanceTimersByTimeAsync(0);
+    t.speak('teacher', 4, 1);
+    t.conn('vi').h.onInput('저기 뭐라고', 'ko', false);
+    await vi.advanceTimersByTimeAsync(150);
+    const shown = t.captions.at(-1)!;
+    t.engine.segment('teacher', 4, second(1), { speechSec: 0.9, doubtful: true });
+    t.engine.end('teacher', 4);
+    const endedAt = Date.now();
+    expect(t.captions.at(-1)).toMatchObject({ id: shown.id, removed: true });
+    expect(t.fallbacks).toHaveLength(1);
+    expect(t.fallbacks[0]).toMatchObject({ channel: 'teacher', samples: 16000, slot: { id: shown.id, seq: shown.seq, endedAt }, meta: { speechSec: 0.9, doubtful: true } });
+    t.conn('vi').h.onOutput('Cái gì', false);
+    t.conn('vi').h.onTurnEnd();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(t.captions.filter((c) => !c.removed && c.final)).toHaveLength(0);
+  });
+
+  it('교사 목소리 크기로 들린 구간이 하나라도 있으면 Live 자막을 그대로 쓴다', async () => {
+    const t = engineSetup({ studentLanguages: ['vi'] });
+    t.engine.start(['teacher']);
+    await vi.advanceTimersByTimeAsync(0);
+    t.speak('teacher', 5, 2);
+    t.conn('vi').h.onInput('교과서를 펴세요', 'ko', false);
+    t.conn('vi').h.onOutput('Mở sách ra', false);
+    t.engine.segment('teacher', 5, second(1), { speechSec: 0.8, doubtful: true });
+    t.engine.segment('teacher', 5, second(1), { speechSec: 0.9, doubtful: false });
+    t.engine.end('teacher', 5);
+    t.conn('vi').h.onTurnEnd();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.finals()).toHaveLength(1);
+    expect(t.finals()[0]).toMatchObject({ transcript: '교과서를 펴세요', translations: { vi: 'Mở sách ra' } });
+    expect(t.fallbacks).toHaveLength(0);
+  });
+
+  it('흘려 보내지 않은 말(목소리를 익히기 전·멀리서 들린 말)의 구간은 구간 정보와 함께 기존 방식으로 넘긴다', async () => {
+    const t = engineSetup();
+    t.engine.start(['teacher']);
+    await vi.advanceTimersByTimeAsync(0);
+    t.engine.segment('teacher', 42, second(2), { speechSec: 1.6, endedAgoMs: 320, doubtful: true });
+    expect(t.fallbacks).toEqual([{ channel: 'teacher', samples: 32000, slot: undefined, meta: { speechSec: 1.6, endedAgoMs: 320, doubtful: true } }]);
   });
 
   it('잡음(구간이 버려진 말)에 답이 없는 것은 놓침으로 세지 않는다', async () => {

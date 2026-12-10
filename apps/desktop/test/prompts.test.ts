@@ -94,6 +94,20 @@ describe('parseSegmentResult', () => {
     expect(parseSegmentResult('{"lang":"ko","transcript":"여러분","translations":[]}')).not.toHaveProperty('clear');
     expect(parsePartialSegment('{"clear":false,"lang":"ko","transcript":"여러분, 오늘').clear).toBe(false);
   });
+
+  it('같은 언어 번역이 또 나오면(모델이 번역을 되풀이하는 고장) 첫 번역만 쓰고 looping 으로 표시한다 (받는 중에도)', () => {
+    const head = '{"clear":true,"lang":"ko","transcript":"지질조사국 천문지질학팀","translations":[{"lang":"ru","text":"Команда астрогеологии"}';
+    expect(parsePartialSegment(head)).not.toHaveProperty('looping');
+    const again = parsePartialSegment(head + ',{"lang":"ru","text":"Геагедезичесващае и');
+    expect(again.looping).toBe(true);
+    expect(again.translations).toEqual({ ru: 'Команда астрогеологии' });
+    expect(parsePartialSegment(head + ',{"lang":"r').looping).toBeUndefined();
+    expect(parsePartialSegment(head + ',{"lang":"ru"').looping).toBeUndefined();
+    expect(parsePartialSegment(head + ',{"lang":"ru","text":"').looping).toBe(true);
+    const two = parseSegmentResult('{"lang":"ko","transcript":"네","translations":[{"lang":"ru","text":"Да"},{"lang":"vi","text":"Vâng"}]}');
+    expect(two).not.toHaveProperty('looping');
+    expect(two.translations).toEqual({ ru: 'Да', vi: 'Vâng' });
+  });
 });
 
 describe('언어·화자 판단', () => {

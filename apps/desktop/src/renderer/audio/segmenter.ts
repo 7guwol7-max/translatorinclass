@@ -71,8 +71,11 @@ export interface SpeechDetector {
 export interface SegmenterStream {
   /** 약 0.1초씩 (말 시작 직전 소리 포함) */
   audio(utterance: number, pcm: Float32Array): void;
-  /** 쉼에서 말 한 덩이가 끝남 (길어서 강제로 자른 곳은 끝이 아니다) */
-  end(utterance: number): void;
+  /**
+   * 쉼에서 말 한 덩이가 끝남 (길어서 강제로 자른 곳은 끝이 아니다).
+   * kept: 이 말 덩이에서 보낸 구간이 있는지. false 면 잡음·여럿이 떠드는 소리·너무 짧은 소리로 보고 버렸으니 Live 도 자막을 내지 않는다
+   */
+  end(utterance: number, kept: boolean): void;
 }
 
 export type { SegmentInfo };
@@ -134,12 +137,16 @@ const VOICE_FALL = 0.1;
 /** 한 번에 이만큼(dB)까지만 올린다 (갑자기 크게 소리친 한 번에 기준이 확 올라가지 않게) */
 const VOICE_MAX_STEP_DB = 6;
 /**
- * 수업 중 처음 익힐 때(목소리를 모를 때): 크기 폭이 이 이상이거나(말과 말 사이가 조용할 만큼 가까이에서 말함),
- * 말소리의 선형예측 잔차 첨도가 이 이상이어야(성대 떨림이 울림·여러 목소리에 묻히지 않고 또렷함) 교사 목소리로 익힌다.
- * 멀리서 떠드는 소리는 울림과 여러 목소리가 섞여 둘 다 낮다.
+ * 수업 중 처음 익힐 때(목소리를 모를 때): 한 사람이 마이크 가까이에서 또렷하게 말한 소리여야 교사 목소리로 익힌다.
+ * - 말소리가 0.8초 이상
+ * - 주변 소리(최근 3초의 하위 20%)보다 13dB 이상 큼: 모둠 활동 소리 위로 뚜렷하게 들림
+ * - 말소리의 선형예측 잔차 첨도가 3.5 이상: 성대 떨림이 울림·여러 목소리에 묻히지 않고 또렷함
+ * 멀리서 떠드는 소리는 주변 소리와 크기가 비슷하고, 울림과 여러 목소리가 섞여 첨도도 낮다.
+ * (크기 폭만 보면 조용한 방에서 멀리 혼자 떠드는 학생 소리로 익히기도 해서 쓰지 않는다)
  */
-const FIRST_VOICE_MIN_RANGE_DB = 24;
-const FIRST_VOICE_MIN_KURTOSIS = 3.45;
+const FIRST_VOICE_MIN_SPEECH_SEC = 0.8;
+const FIRST_VOICE_MIN_ABOVE_AMBIENT_DB = 13;
+const FIRST_VOICE_MIN_KURTOSIS = 3.5;
 /** 주변 소리: 최근 3초 소리 크기의 하위 20% — 모둠 활동처럼 계속 떠드는 소리도 여기에 잡힌다 */
 const AMBIENT_FRAMES = 94;
 const AMBIENT_PERCENTILE = 0.2;
@@ -148,6 +155,9 @@ const AMBIENT_MARGIN_DB = 6;
 /** 처음 약 1초는 배경 소음 크기를 빨리 맞춘다 */
 const WARMUP_FRAMES = 31;
 const TAIL_KEEP_FRAMES = 6; // 끝부분 쉼은 약 0.2초만 남긴다
+/** 목소리를 익히기 전에 들린 구간은 최근 3개까지, 10초 안의 것만 (목소리를 익히는 순간 함께 보낸다) */
+const HELD_MAX = 3;
+const HELD_MAX_AGE_MS = 10_000;
 /** 최대 길이에 가까워지면(이만큼 남으면) 짧은 숨 쉼(약 0.1초)에서도 자른다 */
 const SOFT_CUT_WINDOW_SEC = 1.5;
 const SOFT_CUT_FRAMES = 3;
@@ -167,8 +177,42 @@ const BABBLE_BELOW_VOICE_DB = 6;
  * 이런 구간은 보내되, 모델이 '가까이서 또렷하게 말한 사람이 없다'고 하면 자막으로 내지 않는다 (멀리서 떠드는 소리를 받아 지어낸 글).
  */
 const DOUBT_BELOW_VOICE_DB = 8;
+/**
+ * 확실하지 않은 구간(배운 목소리보다 한참 작은 소리)은 교사가 또렷하게 한 말이 끝난 뒤 이 시간 안에 시작한 것만 보낸다.
+ * 교사가 한동안 말하지 않는 동안 들린 작은 말소리는 학생들끼리 하는 말로 보고 보내지 않는다.
+ * 모델에게 '가까이서 또렷하게 말했는지' 물어도, 멀리서 한 사람 목소리가 또렷하게 들리면 가려내지 못했다 (실제 Gemini 점검에서 잡담 3번 모두 통과).
+ * 수업 중 고개를 돌리거나 물러나 작게 한 말은 대개 또렷한 말 바로 뒤라 그대로 보낸다.
+ * '작은 목소리도' 감도에서는 시간과 상관없이 보낸다 (칠판 앞처럼 멀리서만 말해도 받도록. 대신 떠드는 소리도 더 받는다).
+ */
+const DOUBT_AFTER_SURE_MS = 6_000;
+/**
+ * 시끄러운 모둠 활동 중 말이 끝난 것 알기. 떠드는 소리가 교사 말의 쉼을 메워 '쉼'이 오지 않으면 최대 길이 가까이 가서야 잘려,
+ * 짧은 문장은 말이 끝나고 2~3초 뒤에야 보내졌다 (실제 Gemini 점검).
+ * 말을 시작할 때 최근 주변 소리의 NOISY_SHARE 이상이 말소리 문턱을 넘었으면(떠드는 소리가 쉼을 메우는 교실), 교사 목소리 크기(배운 크기와
+ * 이번 구간에서 가장 크게 말한 소리 중 작은 쪽)에서 TAIL_BELOW_VOICE_DB 안에 드는 소리가 TAIL_QUIET_MS(속도 설정의 쉼보다 짧지는 않게) 동안
+ * 없으면 교사가 말을 마친 것으로 본다. 조용한 교실·떠드는 소리가 문턱 아래인 교실에서는 쓰지 않는다 (작게 말한 부분에서 문장을 잘라 요청만 늘어난다).
+ * 주변 소리 '크기'(중앙값)로 정하면 문턱 아래에서만 웅성대는 교실에서도 켜져 문장이 쪼개지고, 정작 실제 점검의 모둠 활동(중앙값이 목소리보다
+ * 18dB 작음)에서는 켜지지 않았다.
+ * TAIL_BELOW_VOICE_DB 를 7dB 로 하면 큰 목소리 문장 바로 뒤에 작게 이어 한 말(고개를 돌린 말·흐린 말끝)에서 잘랐고, 그 뒤는 새 구간을 시작하지
+ * 못하거나 떠드는 소리로 버려져 빠졌다 (모의 강의에서 작게 이어 한 문장 1개, 실제 녹음한 긴 문장의 끝 2.3초).
+ */
+const TAIL_BELOW_VOICE_DB = 10;
+const TAIL_QUIET_MS = 400;
+const NOISY_SHARE = 0.2;
+/** 주변 소리: 말 구간 밖에서 들린 소리(버린 구간 포함, 보낸 구간은 뺌) 최근 약 3초. 15초보다 오래된 것은 쓰지 않는다 */
+const BG_FRAMES = 94;
+const BG_MAX_AGE_MS = 15_000;
 /** 말 한 덩이 번호 (마이크가 여러 개여도 겹치지 않게 모듈 전체에서 센다) */
 let nextUtterance = 1;
+
+interface HeldSegment {
+  pcm: Float32Array;
+  speechSec: number;
+  level: number;
+  utterance: number;
+  /** 말이 끝난 칸 (framesSeen 기준) */
+  endFrame: number;
+}
 
 export function frameDb(frame: Float32Array): number {
   let sum = 0;
@@ -212,6 +256,24 @@ export class Segmenter {
   private holding: boolean;
   /** 이번 말 덩이를 Live 로 흘려 보내는 중 (기다리는 동안 시작한 말은 흘려 보내지 않는다) */
   private streaming = false;
+  /** 이번 말 덩이에서 보낸 구간이 있는지 */
+  private uttKept = false;
+  /** 목소리를 익히기 전에 들린 구간들 (목소리를 익히는 순간 바로 앞에 한 교사 말도 보내려고 잠깐 둔다) */
+  private held: HeldSegment[] = [];
+  /** 교사 목소리 크기로 들린(확실한) 마지막 구간이 끝난 칸 (framesSeen 기준) */
+  private lastSureFrame = Number.NEGATIVE_INFINITY;
+  /** 이번 구간이 시작한 칸 */
+  private segStartFrame = 0;
+  /** 말 구간 밖에서 들린 소리 크기 (주변이 얼마나 시끄러운지) */
+  private bgDbs: { frame: number; db: number }[] = [];
+  /** 이번 구간을 시작할 때 주변이 시끄러웠는지 */
+  private segNoisy = false;
+  /** 이번 구간 앞부분 중 이미 주변 소리로 센 칸 수 (말 시작 직전 소리) */
+  private segBgSkip = 0;
+  /** 교사 목소리 크기 근처의 소리가 마지막으로 들린 뒤 지난 칸 수 */
+  private sinceVoice = 0;
+  /** 시끄러운 교실에서 교사 목소리가 끊겨 자르는 중 */
+  private voiceTailCut = false;
 
   constructor(private readonly opts: SegmenterOptions) {
     this.params = opts.params;
@@ -226,9 +288,11 @@ export class Segmenter {
     return this.holding;
   }
 
-  /** 목소리를 익히지 않고 바로 보내기 시작한다 (그동안의 구간은 '확실하지 않음'으로 보낸다) */
+  /** 목소리를 익히지 않고 바로 보내기 시작한다 (그동안의 구간은 '확실하지 않음'으로 보낸다). 바로 앞에 들린 말 하나도 보낸다 */
   releaseHold(): void {
+    if (!this.holding) return;
     this.holding = false;
+    this.sendHeld(true);
   }
 
   setParams(params: SegmenterParams): void {
@@ -313,6 +377,7 @@ export class Segmenter {
     const speech = audible && p >= CONTINUE_P;
     this.trailingSilence = speech ? 0 : this.trailingSilence + 1;
     this.softQuiet = audible && p >= ONSET_P ? 0 : this.softQuiet + 1;
+    if (this.voiceDb !== null) this.sinceVoice = db >= Math.min(this.voiceDb, this.segPeak) - TAIL_BELOW_VOICE_DB ? 0 : this.sinceVoice + 1;
     this.opts.onLevel?.(db, speech, this.segGate);
 
     const pr = this.params;
@@ -324,6 +389,10 @@ export class Segmenter {
     if (silenceMs >= pr.pauseMs && voicedSec >= pr.minSegmentSec) {
       this.finish(false);
     } else if (silenceMs >= pr.flushSilenceMs) {
+      this.finish(false);
+    } else if (this.voiceEnded() && voicedSec >= pr.minSegmentSec) {
+      // 시끄러운 교실: 떠드는 소리가 쉼을 메워도 교사 목소리가 끊겼으면 말이 끝난 것으로 본다
+      this.voiceTailCut = true;
       this.finish(false);
     } else if (nearMax && this.softQuiet >= SOFT_CUT_FRAMES && voicedSec >= pr.minSegmentSec) {
       // 길어지기 전에 숨 쉬는 곳에서 자른다 (단어 중간에서 강제로 자르는 일을 줄인다)
@@ -366,7 +435,26 @@ export class Segmenter {
     this.noiseDb = clampFloor(this.noiseDb + (db - this.noiseDb) * rate);
   }
 
+  /** 교사 목소리로 말하던 구간에서, 시끄러운 교실인데 교사 목소리 크기의 소리가 쉼 길이만큼 끊겼는지 */
+  private voiceEnded(): boolean {
+    if (!this.segNoisy || this.voiceDb === null || this.segPeak < this.voiceDb - DOUBT_BELOW_VOICE_DB) return false;
+    return this.sinceVoice * FRAME_MS >= Math.max(TAIL_QUIET_MS, this.params.pauseMs);
+  }
+
+  private noteBackground(db: number): void {
+    this.bgDbs.push({ frame: this.framesSeen, db });
+    if (this.bgDbs.length > BG_FRAMES) this.bgDbs.shift();
+  }
+
+  /** 최근 주변 소리(말 구간 밖 소리) 가운데 문턱(gate) 이상인 칸의 비율 (1초 넘게 모이지 않았으면 모름) */
+  private loudBackgroundShare(gate: number): number | null {
+    const maxAge = BG_MAX_AGE_MS / FRAME_MS;
+    const recent = this.bgDbs.filter((b) => this.framesSeen - b.frame <= maxAge);
+    return recent.length >= WARMUP_FRAMES ? recent.filter((b) => b.db >= gate).length / recent.length : null;
+  }
+
   private rememberPreRoll(frame: Frame): void {
+    this.noteBackground(frame.db);
     this.preRoll.push(frame);
     const max = Math.ceil(this.params.preRollMs / FRAME_MS);
     while (this.preRoll.length > max) this.preRoll.shift();
@@ -382,10 +470,18 @@ export class Segmenter {
   private begin(gate: number, continued = false): void {
     if (!continued) {
       this.utterance = nextUtterance++;
-      this.streaming = !this.holding;
+      this.uttKept = false;
+      this.streaming = this.shouldStream();
       this.streamPush([...this.preRoll, ...this.onset]);
       this.opts.onOnset?.();
     }
+    this.segStartFrame = continued ? this.framesSeen : this.framesSeen - this.onset.length;
+    this.segBgSkip = continued ? 0 : this.preRoll.length;
+    if (!continued) {
+      const loud = this.loudBackgroundShare(gate);
+      this.segNoisy = this.voiceDb !== null && loud !== null && loud >= NOISY_SHARE;
+    }
+    this.sinceVoice = 0;
     this.active = true;
     this.segGate = gate;
     if (!continued) this.segPeak = -120;
@@ -400,20 +496,41 @@ export class Segmenter {
   private finish(force: boolean, continuing = false): void {
     const keep = this.frames.length - Math.max(0, this.trailingSilence - TAIL_KEEP_FRAMES);
     const frames = this.frames.slice(0, keep);
-    const endedAgoMs = continuing ? 0 : Math.round(this.trailingSilence * FRAME_MS);
+    // 교사 목소리가 끊겨 자른 경우 떠드는 소리는 그대로 두되(말끝을 자르지 않게), 말이 끝난 때는 목소리가 끊긴 때로 본다
+    const endedFrames = Math.max(this.trailingSilence, this.voiceTailCut ? this.sinceVoice : 0);
+    const endedAgoMs = continuing ? 0 : Math.round(endedFrames * FRAME_MS);
+    const allFrames = this.frames;
+    const bgSkip = this.segBgSkip;
+    this.voiceTailCut = false;
     this.active = false;
     this.frames = [];
     this.trailingSilence = 0;
     this.softQuiet = 0;
     const wasHolding = this.holding;
-    const segment = this.keepSegment(frames, this.segGate, force);
-    // 기다리는 중에는 목소리를 익힌 구간(이 구간으로 기다림이 끝남)만 보낸다
-    if (segment && !(wasHolding && this.holding)) this.opts.onSegment(segment.pcm, { utterance: this.utterance, speechSec: segment.speechSec, endedAgoMs, doubtful: segment.doubtful });
+    const voiceBefore = this.voiceDb;
+    let segment = this.keepSegment(frames, this.segGate, force);
+    if (segment?.doubtful && voiceBefore !== null && this.quietTooLong()) segment = null;
+    // 주변 소리 크기에는 버린 구간과 보낸 구간 끝의 쉼을 넣는다 (교사 말은 넣지 않는다)
+    for (const f of allFrames.slice(segment ? Math.max(bgSkip, keep) : bgSkip)) this.noteBackground(f.db);
+    // 교사 목소리 크기로 들린 구간(또는 지금 목소리를 익힌 구간)이 끝난 때를 기억한다
+    if (segment && (!segment.doubtful || (voiceBefore === null && this.voiceDb !== null))) {
+      this.lastSureFrame = this.framesSeen - Math.round(endedAgoMs / FRAME_MS);
+    }
+    if (segment && wasHolding && this.holding) {
+      // 기다리는 중: 보내지 않고 잠깐 둔다
+      this.held.push({ pcm: segment.pcm, speechSec: segment.speechSec, level: segment.level, utterance: this.utterance, endFrame: this.framesSeen - Math.round(endedAgoMs / FRAME_MS) });
+      while (this.held.length > HELD_MAX) this.held.shift();
+    } else if (segment) {
+      // 이 구간으로 목소리를 익혔으면 바로 앞에 한 교사 말(같은 크기)도 먼저 보낸다
+      if (wasHolding) this.sendHeld(false);
+      this.uttKept = true;
+      this.opts.onSegment(segment.pcm, { utterance: this.utterance, speechSec: segment.speechSec, endedAgoMs, doubtful: segment.doubtful });
+    }
     if (!continuing) this.streamEnd();
   }
 
   /** 버릴 구간이면 null: 말소리가 너무 짧거나, 대부분 문턱보다 작은 말소리(멀리서 들린 말)거나, 여럿이 떠드는 소리거나, 크기가 일정한 소음 */
-  private keepSegment(frames: Frame[], gate: number, force: boolean): { pcm: Float32Array; speechSec: number; doubtful: boolean } | null {
+  private keepSegment(frames: Frame[], gate: number, force: boolean): { pcm: Float32Array; speechSec: number; doubtful: boolean; level: number } | null {
     const speechDbs = frames.filter((f) => f.p >= ONSET_P && f.db >= gate).map((f) => f.db);
     const speechSec = (speechDbs.length * FRAME_MS) / 1000;
     if (speechSec < this.params.minSpeechSec && !(force && speechSec >= 0.25)) return null;
@@ -426,18 +543,49 @@ export class Segmenter {
     // 배우기 전의 목소리 크기로 판단한다 (이 구간으로 처음 배우는 경우도 확실하지 않음)
     const doubtful = this.voiceDb === null || level < this.voiceDb - DOUBT_BELOW_VOICE_DB;
     // 목소리는 교사 목소리 크기 근처의 또렷한 말로만 배운다: 한참 작은 소리(멀리서 떠드는 소리)로 배우면 기준이 내려가 잡담을 더 받게 된다
-    if (speechSec >= LEARN_MIN_SPEECH_SEC && range >= LEARN_MIN_RANGE_DB) {
-      const learn = this.voiceDb !== null ? !doubtful : this.opts.calibrating === true || this.looksClose(frames, level, range);
-      if (learn) this.learnVoice(level);
+    const clearSpeech = speechSec >= LEARN_MIN_SPEECH_SEC && range >= LEARN_MIN_RANGE_DB;
+    if (this.voiceDb !== null ? clearSpeech && !doubtful : this.opts.calibrating === true ? clearSpeech : this.looksClose(frames, level, speechSec)) {
+      this.learnVoice(level);
     }
     const out = new Float32Array(frames.length * FRAME);
     frames.forEach((f, i) => out.set(f.samples, i * FRAME));
-    return { pcm: out, speechSec, doubtful };
+    return { pcm: out, speechSec, doubtful, level };
+  }
+
+  /** 이번 구간이 교사가 또렷하게 말을 마친 지 한참 뒤에 시작했는지 ('작은 목소리도' 감도에서는 보지 않는다) */
+  private quietTooLong(): boolean {
+    return this.sensitivity !== 'high' && (this.segStartFrame - this.lastSureFrame) * FRAME_MS > DOUBT_AFTER_SURE_MS;
+  }
+
+  /**
+   * 목소리를 익히기 전에 들어 둔 구간을 보낸다 (모두 '확실하지 않음' → 모델이 또렷한 말인지 한 번 더 본다).
+   * 목소리를 익혔으면 최근 10초 안에 익힌 목소리 크기 근처로 들린 구간만(교사가 그 앞에 한 말), 바로 시작을 눌렀으면 가장 최근 구간 하나만.
+   */
+  private sendHeld(latestOnly: boolean): void {
+    const held = latestOnly ? this.held.slice(-1) : this.held;
+    this.held = [];
+    for (const h of held) {
+      const ageMs = Math.round((this.framesSeen - h.endFrame) * FRAME_MS);
+      if (ageMs > HELD_MAX_AGE_MS) continue;
+      if (this.voiceDb !== null && h.level < this.voiceDb - DOUBT_BELOW_VOICE_DB) continue;
+      this.opts.onSegment(h.pcm, { utterance: h.utterance, speechSec: h.speechSec, endedAgoMs: ageMs, doubtful: true });
+    }
+  }
+
+  /**
+   * Live 로 흘려 보낼 말인지 (말을 시작할 때 정한다): 목소리를 익혔고, 시작 부분이 교사 목소리 크기 근처일 때만.
+   * 목소리를 모르거나 한참 작게 들린 말(멀리서 떠드는 소리일 수 있음)은 흘려 보내지 않고 구간으로만 보낸다 → 모델이 또렷한 말인지 확인한다.
+   * (흘려 보내면 Live 가 말하는 도중에 자막을 띄워 버린다)
+   */
+  private shouldStream(): boolean {
+    if (!this.opts.stream || this.holding || this.voiceDb === null) return false;
+    const start = this.onset.filter((f) => f.p >= ONSET_P).map((f) => f.db);
+    return start.length > 0 && Math.max(...start) >= this.voiceDb - DOUBT_BELOW_VOICE_DB;
   }
 
   /** 목소리를 처음 익힐 때: 마이크 가까이에서 한 사람이 또렷하게 말한 소리인지 */
-  private looksClose(frames: Frame[], level: number, range: number): boolean {
-    if (range >= FIRST_VOICE_MIN_RANGE_DB) return true;
+  private looksClose(frames: Frame[], level: number, speechSec: number): boolean {
+    if (speechSec < FIRST_VOICE_MIN_SPEECH_SEC || level - this.ambientDb() < FIRST_VOICE_MIN_ABOVE_AMBIENT_DB) return false;
     const loud = frames.filter((f) => f.p >= ONSET_P && f.db >= level - 15).map((f) => residualKurtosis(f.samples));
     return loud.length > 0 && percentile(loud, 0.5) >= FIRST_VOICE_MIN_KURTOSIS;
   }
@@ -468,7 +616,7 @@ export class Segmenter {
   private streamEnd(): void {
     if (!this.opts.stream || !this.streaming) return;
     this.streamFlush();
-    this.opts.stream.end(this.utterance);
+    this.opts.stream.end(this.utterance, this.uttKept);
     this.streaming = false;
   }
 }

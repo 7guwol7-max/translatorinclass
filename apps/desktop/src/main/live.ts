@@ -11,7 +11,7 @@ import { speakerFor } from '../shared/prompts';
 import { concatWithGap, durationSec } from '../shared/wav';
 import type { LiveConnection, LiveHandlers } from './providers/gemini-live';
 import { ProviderError } from './providers/errors';
-import type { CaptionSlot } from './pipeline';
+import type { CaptionSlot, SegmentMeta } from './pipeline';
 
 /** 받는 중 자막을 다시 그리는 최소 간격 */
 const PARTIAL_INTERVAL_MS = 120;
@@ -44,8 +44,8 @@ export interface LiveEngineDeps {
   onCaption(caption: Caption): void;
   onStatus(message: StatusMessage): void;
   onLiveStatus(status: LiveStatus): void;
-  /** 기존 방식으로 처리 (slot 이 있으면 같은 자막 자리에 쓴다) */
-  fallback(channel: Channel, pcm: Float32Array, slot?: CaptionSlot): void;
+  /** 기존 방식으로 처리 (slot 이 있으면 같은 자막 자리에 쓴다). meta: 화면이 보낸 구간 정보 ('확실하지 않음'이면 모델이 또렷한 말인지 확인) */
+  fallback(channel: Channel, pcm: Float32Array, slot?: CaptionSlot, meta?: SegmentMeta): void;
   /** 자막 순서 번호 (기존 방식과 같은 순서를 쓴다) */
   nextSeq(): number;
   /** 말이 끝난 뒤 자막이 다 나오기까지 걸린 시간 (화면의 '자막 지연') */
@@ -97,7 +97,11 @@ interface Utterance {
   inDone: boolean;
   outDone: Set<string>;
   segments: Float32Array[];
-  state: 'open' | 'final' | 'fallback';
+  /** 받은 구간 중 하나라도 교사 목소리 크기 근처로 들렸는지 (모두 '확실하지 않음'이면 Live 자막을 쓰지 않고 기존 방식으로 확인한다) */
+  sure: boolean;
+  speechSec: number;
+  /** dropped: 화면이 잡음·떠드는 소리로 보고 버린 말 (자막을 내지 않는다) */
+  state: 'open' | 'final' | 'fallback' | 'dropped';
   shownAt: number;
   showTimer: unknown;
   checkTimer: unknown;
@@ -182,27 +186,39 @@ export class LiveEngine {
     for (const s of ch.sessions.values()) this.send(ch, s, id, pcm);
   }
 
-  /** 쉼에서 말 한 덩이가 끝남 */
-  end(channel: Channel, id: number): void {
+  /**
+   * 쉼에서 말 한 덩이가 끝남.
+   * kept=false: 화면이 그 말을 잡음·여럿이 떠드는 소리·너무 짧은 소리로 보고 버렸다 → 자막을 내지 않는다 (띄운 자막은 지운다).
+   * 받은 구간이 모두 '확실하지 않음'(멀리서 들린 말일 수 있음)이면 Live 자막을 쓰지 않고, 기존 방식으로 같은 자리에 다시 받는다 (모델이 또렷한 말인지 확인).
+   */
+  end(channel: Channel, id: number, kept = true): void {
     const ch = this.channels.get(channel);
     const u = ch ? this.find(ch, id) : undefined;
     if (!ch || !u || u.endedAt !== null) return;
     u.endedAt = this.now();
     for (const s of ch.sessions.values()) this.send(ch, s, id, null);
-    this.check(ch, u);
+    if (!kept) this.discard(ch, u);
+    else if (u.segments.length > 0 && !u.sure) this.recheck(ch, u);
+    else this.check(ch, u);
   }
 
   /** 같은 말을 구간으로도 받는다: Live 가 그 말을 못 받으면 이걸로 기존 방식 처리 */
-  segment(channel: Channel, id: number, pcm: Float32Array): void {
+  segment(channel: Channel, id: number, pcm: Float32Array, meta: SegmentMeta = {}): void {
     const ch = this.channels.get(channel);
     const u = ch ? this.find(ch, id) : undefined;
     if (!u) {
-      this.deps.fallback(channel, pcm);
+      // 흘려 보내지 않은 말 (목소리를 익히기 전·멀리서 들린 말): 기존 방식으로
+      this.deps.fallback(channel, pcm, undefined, meta);
       return;
     }
-    if (u.state === 'open') u.segments.push(pcm);
-    else if (u.state === 'fallback') this.deps.fallback(channel, pcm);
-    // final: Live 가 이미 자막을 만들었다
+    if (u.state === 'open') {
+      u.segments.push(pcm);
+      u.speechSec += meta.speechSec ?? durationSec(pcm);
+      if (!meta.doubtful) u.sure = true;
+    } else if (u.state === 'fallback') {
+      this.deps.fallback(channel, pcm, undefined, meta);
+    }
+    // final: Live 가 이미 자막을 만들었다 / dropped: 버린 말
   }
 
   status(): LiveStatus {
@@ -423,6 +439,8 @@ export class LiveEngine {
       inDone: false,
       outDone: new Set(),
       segments: [],
+      sure: false,
+      speechSec: 0,
       state: 'open',
       shownAt: 0,
       showTimer: null,
@@ -596,6 +614,48 @@ export class LiveEngine {
     const allDone = u.inDone && v.needed.every((t) => u.outDone.has(t));
     if (ch.failed || allDone || quietFor >= SETTLE_MS) this.settle(ch, u);
     else this.scheduleCheck(ch, u, SETTLE_MS - quietFor);
+  }
+
+  /** 화면이 버린 말: 받는 중 띄운 자막이 있으면 지운다 */
+  private discard(ch: ChannelState, u: Utterance): void {
+    this.stopTimers(u);
+    if (u.shownAt > 0) this.retract(ch, u);
+    u.state = 'dropped';
+    u.segments = [];
+    this.maybeRotate(ch);
+  }
+
+  /** 멀리서 들린 말일 수 있음: 띄운 자막은 거두고, 같은 자리에 기존 방식으로 다시 받는다 (또렷한 말이 아니면 자막을 내지 않는다) */
+  private recheck(ch: ChannelState, u: Utterance): void {
+    this.stopTimers(u);
+    if (u.shownAt > 0) this.retract(ch, u);
+    u.state = 'fallback';
+    this.deps.fallback(ch.channel, concatWithGap(u.segments, 0), { ...u.slot, endedAt: u.endedAt ?? this.now() }, { speechSec: u.speechSec, doubtful: true });
+    u.segments = [];
+    this.maybeRotate(ch);
+  }
+
+  private retract(ch: ChannelState, u: Utterance): void {
+    const v = this.view(ch, u);
+    this.deps.onCaption({
+      id: u.slot.id,
+      seq: u.slot.seq,
+      ts: u.slot.ts,
+      speaker: v?.speaker ?? 'teacher',
+      lang: v?.lang ?? 'ko',
+      transcript: '',
+      translations: {},
+      latencyMs: 0,
+      final: true,
+      removed: true,
+    });
+  }
+
+  private stopTimers(u: Utterance): void {
+    if (u.checkTimer !== null) this.clearTimer(u.checkTimer);
+    if (u.showTimer !== null) this.clearTimer(u.showTimer);
+    u.checkTimer = null;
+    u.showTimer = null;
   }
 
   /** 자막을 확정한다. 받은 것이 없거나 번역이 하나도 없으면 기존 방식으로 넘긴다 */
