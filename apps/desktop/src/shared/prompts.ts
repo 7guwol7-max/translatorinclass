@@ -27,6 +27,7 @@ export const GEMINI_SYSTEM_INSTRUCTION = [
   'Speech is cut at pauses, so a clip may be only part of a sentence. Translate such a fragment naturally without inventing the missing part, and set complete to false.',
   'Transcribe only the main speaker, who talks clearly and close to the microphone (the teacher, or a student answering). Ignore distant voices, background chatter, murmuring, whispering, laughter, coughing, chairs, music and other noise.',
   'If the clip has no clear speech from the main speaker (only silence, noise or background chatter), return an empty lang, an empty transcript and no translations. Never guess, and never write video sign-offs such as "Thank you for watching" or subtitle credits.',
+  'Decide clear first: true only if a main speaker close to the microphone says words you can actually make out (background noise or chatter behind them is fine); false if the clip has only distant or background voices, several people talking over each other with no main speaker, murmuring, whispering, noise or silence.',
 ].join('\n');
 
 /** 언어별 교실 말투 (학생에게 말할 때) */
@@ -112,6 +113,7 @@ export function parseGlossary(text: string): string[] {
 export const SEGMENT_RESPONSE_SCHEMA = {
   type: 'OBJECT',
   properties: {
+    clear: { type: 'BOOLEAN', description: 'true if a main speaker close to the microphone says words you can make out (background noise is fine); false if only distant or background voices, overlapping chatter, murmuring, noise or silence' },
     lang: { type: 'STRING', description: 'ISO 639-1 code of the spoken language, e.g. ko, vi, zh, ru. Empty if no speech.' },
     transcript: { type: 'STRING' },
     translations: {
@@ -128,9 +130,10 @@ export const SEGMENT_RESPONSE_SCHEMA = {
     },
     complete: { type: 'BOOLEAN', description: 'true if the transcript ends at the end of a sentence or question; false if it stops mid-sentence' },
   },
-  required: ['lang', 'transcript', 'translations', 'complete'],
-  // 언어 → 받아쓰기 → 번역 순서로 받아야 스트리밍 중에 받아쓰기부터 먼저 보여줄 수 있다
-  propertyOrdering: ['lang', 'transcript', 'translations', 'complete'],
+  required: ['clear', 'lang', 'transcript', 'translations', 'complete'],
+  // 또렷한지 → 언어 → 받아쓰기 → 번역 순서로 받아야 스트리밍 중에 받아쓰기부터 먼저 보여줄 수 있다
+  // (또렷한지를 먼저 정하게 해야 멀리서 떠드는 소리를 받아쓰며 문장을 지어내기 전에 판단한다)
+  propertyOrdering: ['clear', 'lang', 'transcript', 'translations', 'complete'],
 } as const;
 
 export interface SegmentResult {
@@ -139,6 +142,8 @@ export interface SegmentResult {
   translations: Record<string, string>;
   /** false 면 문장 중간에서 끊긴 구간 (없으면 끝난 것으로 본다) */
   complete?: boolean;
+  /** 모델 판단: 마이크 가까이서 또렷하게 말한 사람이 있는지 (없으면 모름) */
+  clear?: boolean;
 }
 
 /** 모델 응답(JSON 문자열)을 검증·정리한다. 말소리가 없으면 transcript 가 빈 문자열 */
@@ -181,7 +186,8 @@ function normalizeSegment(data: unknown): SegmentResult {
     }
   }
   if (!transcript) return empty;
-  return { lang, transcript, translations, complete: obj.complete !== false };
+  const clear = typeof obj.clear === 'boolean' ? { clear: obj.clear } : {};
+  return { lang, transcript, translations, complete: obj.complete !== false, ...clear };
 }
 
 function stripCodeFence(text: string): string {

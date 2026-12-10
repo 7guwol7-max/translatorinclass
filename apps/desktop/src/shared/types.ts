@@ -152,6 +152,8 @@ export interface SegmentInfo {
   speechSec: number;
   /** 말이 끝난 뒤 쉼을 확인하느라 기다린 시간 (ms, 말하는 중에 자른 구간은 0) */
   endedAgoMs: number;
+  /** 교사 목소리 크기를 아직 모르거나 그보다 한참 작은 소리 (멀리서 들린 말·떠드는 소리일 수 있다) */
+  doubtful?: boolean;
 }
 
 export type QuotaPressure = 'normal' | 'saving' | 'exhausted';

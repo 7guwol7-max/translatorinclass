@@ -62,6 +62,8 @@ export interface SegmentMeta {
   speechSec?: number;
   /** 말이 끝난 뒤 구간이 나오기까지 기다린 시간 (ms) — 자막 지연을 실제 말 끝부터 잰다 */
   endedAgoMs?: number;
+  /** 교사 목소리를 아직 모르거나 그보다 한참 작은 소리: 모델이 '또렷한 말 없음'(clear=false)이라 하면 버린다 */
+  doubtful?: boolean;
 }
 
 export interface PipelineDeps {
@@ -105,6 +107,8 @@ interface QueueItem {
   pcm: Float32Array;
   /** 말소리로 들린 길이 (초) — 받아쓰기가 소리에 비해 너무 긴지 볼 때 쓴다 */
   speechSec: number;
+  /** 멀리서 들린 소리일 수 있는 구간 (SegmentMeta.doubtful). 묶으면 모두 그럴 때만 */
+  doubtful: boolean;
   retried: boolean;
   /** 이 모델에서 실패해 다시 보내는 중이면 다른 모델을 먼저 쓴다 */
   avoid?: string;
@@ -145,7 +149,7 @@ export class Pipeline {
     if (pcm.length === 0) return;
     const endedAgo = Math.min(MAX_ENDED_AGO_MS, Math.max(0, meta.endedAgoMs ?? 0));
     const speechSec = meta.speechSec !== undefined && meta.speechSec > 0 ? Math.min(meta.speechSec, durationSec(pcm)) : durationSec(pcm);
-    this.queue.push({ channel, pcm, speechSec, retried: false, enqueuedAt: slot?.endedAt ?? this.now() - endedAgo, slot });
+    this.queue.push({ channel, pcm, speechSec, doubtful: meta.doubtful === true, retried: false, enqueuedAt: slot?.endedAt ?? this.now() - endedAgo, slot });
     let total = this.queue.reduce((n, q) => n + durationSec(q.pcm), 0);
     let dropped = 0;
     while (total > MAX_QUEUE_SEC && this.queue.length > 1) {
@@ -397,6 +401,8 @@ export class Pipeline {
       lastPartial = raw;
       // 군말·소리 표시뿐이거나 영상 끝인사로 이어질 수 있는 글은 확정될 때까지 보여주지 않는다
       if (holdPartial(raw.transcript, batch.speechSec)) return;
+      // 멀리서 들린 소리일 수 있는데 모델도 또렷한 말이 아니라고 하면 보여주지 않는다
+      if (batch.doubtful && raw.clear === false) return;
       const p = cleanResult(raw);
       const key = p.transcript + JSON.stringify(p.translations);
       const now = this.now();
@@ -478,6 +484,8 @@ export class Pipeline {
   /** 자막으로 내면 안 되는 받아쓰기인지 (없음·군말·영상 끝인사·소리에 비해 너무 김·앞 문장 되풀이) */
   private noise(r: SegmentResult, batch: QueueItem): string | null {
     if (!r.transcript) return 'empty';
+    // 확실하지 않은 구간(멀리서 들린 소리일 수 있음)인데 모델도 가까이서 또렷하게 말한 사람이 없다고 하면 지어낸 글로 본다
+    if (batch.doubtful && r.clear === false) return 'unclear';
     return noiseReason({ transcript: r.transcript, speechSec: batch.speechSec, recent: this.context.map((c) => c.transcript) });
   }
 
@@ -683,6 +691,7 @@ export class Pipeline {
     const parts: Float32Array[] = [];
     let total = 0;
     let speechSec = 0;
+    let doubtful = true;
     let retried = false;
     const avoid = this.queue[0].avoid;
     const enqueuedAt = this.queue[0].enqueuedAt;
@@ -693,11 +702,12 @@ export class Pipeline {
       parts.push(item.pcm);
       total += d;
       speechSec += item.speechSec;
+      doubtful &&= item.doubtful;
       retried ||= item.retried;
       taken++;
     }
     this.queue = this.queue.slice(taken);
-    return { channel, pcm: concatWithGap(parts), speechSec, retried, avoid, enqueuedAt, slot };
+    return { channel, pcm: concatWithGap(parts), speechSec, doubtful, retried, avoid, enqueuedAt, slot };
   }
 }
 

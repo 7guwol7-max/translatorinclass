@@ -247,6 +247,19 @@ describe('Segmenter', () => {
     expect(high.segments).toHaveLength(2);
   });
 
+  it('목소리를 아직 모르거나 배운 목소리보다 한참 작은 구간은 확실하지 않다고 알린다', () => {
+    const far = (sec: number) => speech(sec, -33);
+    // 처음 구간은 목소리를 모르는 채로 받으므로 확실하지 않음, 배운 뒤 같은 크기로 말하면 확실함
+    const learned = run([quiet(1), speech(3), quiet(1), speech(3), quiet(1)]);
+    expect(learned.segments.map((s) => s.info.doubtful)).toEqual([true, false]);
+    // 작은 목소리도 받는 감도: 교사 목소리보다 13dB 작은 말은 보내지만 확실하지 않음
+    const high = run([quiet(1), speech(3), quiet(1), far(3), quiet(1)], { sensitivity: 'high' });
+    expect(high.segments.map((s) => s.info.doubtful)).toEqual([true, true]);
+    // 지난번에 배운 목소리로 시작하면 첫 말부터 확실함
+    const known = run([quiet(1), speech(3, -20), quiet(1)], { voiceDb: -18 });
+    expect(known.segments.map((s) => s.info.doubtful)).toEqual([false]);
+  });
+
   it('지난번에 배운 목소리 크기로 시작하면 첫 말부터 먼 말소리를 거른다', () => {
     const fresh = run([quiet(1), speech(3, -42), quiet(1)]);
     expect(fresh.segments).toHaveLength(1); // 아직 모르면 받는다

@@ -142,6 +142,11 @@ const STEADY_NOISE_STD_DB = 2.5;
  */
 const BABBLE_RANGE_DB = 12;
 const BABBLE_BELOW_VOICE_DB = 6;
+/**
+ * 배운 교사 목소리보다 이만큼(dB) 넘게 작은 구간, 또는 목소리를 아직 모를 때의 구간은 '확실하지 않음'으로 표시한다.
+ * 이런 구간은 보내되, 모델이 '가까이서 또렷하게 말한 사람이 없다'고 하면 자막으로 내지 않는다 (멀리서 떠드는 소리를 받아 지어낸 글).
+ */
+const DOUBT_BELOW_VOICE_DB = 8;
 /** 말 한 덩이 번호 (마이크가 여러 개여도 겹치지 않게 모듈 전체에서 센다) */
 let nextUtterance = 1;
 
@@ -365,12 +370,12 @@ export class Segmenter {
     this.trailingSilence = 0;
     this.softQuiet = 0;
     const segment = this.keepSegment(frames, this.segGate, force);
-    if (segment) this.opts.onSegment(segment.pcm, { utterance: this.utterance, speechSec: segment.speechSec, endedAgoMs });
+    if (segment) this.opts.onSegment(segment.pcm, { utterance: this.utterance, speechSec: segment.speechSec, endedAgoMs, doubtful: segment.doubtful });
     if (!continuing) this.streamEnd();
   }
 
   /** 버릴 구간이면 null: 말소리가 너무 짧거나, 대부분 문턱보다 작은 말소리(멀리서 들린 말)거나, 여럿이 떠드는 소리거나, 크기가 일정한 소음 */
-  private keepSegment(frames: Frame[], gate: number, force: boolean): { pcm: Float32Array; speechSec: number } | null {
+  private keepSegment(frames: Frame[], gate: number, force: boolean): { pcm: Float32Array; speechSec: number; doubtful: boolean } | null {
     const speechDbs = frames.filter((f) => f.p >= ONSET_P && f.db >= gate).map((f) => f.db);
     const speechSec = (speechDbs.length * FRAME_MS) / 1000;
     if (speechSec < this.params.minSpeechSec && !(force && speechSec >= 0.25)) return null;
@@ -380,10 +385,12 @@ export class Segmenter {
     if (stdDev(dbs) < STEADY_NOISE_STD_DB) return null;
     const range = percentile(dbs, 0.9) - percentile(dbs, 0.1);
     if (range < BABBLE_RANGE_DB && (this.voiceDb === null || level < this.voiceDb - BABBLE_BELOW_VOICE_DB)) return null;
+    // 배우기 전의 목소리 크기로 판단한다 (이 구간으로 처음 배우는 경우도 확실하지 않음)
+    const doubtful = this.voiceDb === null || level < this.voiceDb - DOUBT_BELOW_VOICE_DB;
     if (speechSec >= LEARN_MIN_SPEECH_SEC && range >= LEARN_MIN_RANGE_DB) this.learnVoice(level);
     const out = new Float32Array(frames.length * FRAME);
     frames.forEach((f, i) => out.set(f.samples, i * FRAME));
-    return { pcm: out, speechSec };
+    return { pcm: out, speechSec, doubtful };
   }
 
   /** 받아들인 구간의 목소리 크기(크게 말한 부분)로 교사 목소리 크기를 배운다 */

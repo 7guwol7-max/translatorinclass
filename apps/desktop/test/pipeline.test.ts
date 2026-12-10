@@ -5,7 +5,7 @@ import { ModelPool } from '../src/main/model-pool';
 import { ProviderError, classifyGeminiError } from '../src/main/providers/errors';
 import type { Caption, Settings, StatusMessage } from '../src/shared/types';
 import { DEFAULT_SETTINGS } from '../src/shared/types';
-import type { SegmentResult } from '../src/shared/prompts';
+import { parsePartialSegment, parseSegmentResult, type SegmentResult } from '../src/shared/prompts';
 
 const second = (n: number) => new Float32Array(16000 * n);
 
@@ -254,6 +254,59 @@ describe('Pipeline', () => {
     const texts = statuses.map((s) => s.text);
     expect(texts.some((t) => t.includes('잠시 연결되지 않아 30초 뒤'))).toBe(true);
     expect(texts.some((t) => t.includes('분당 요청 한도'))).toBe(false);
+  });
+
+  it('확실하지 않은 구간(멀리서 들린 소리일 수 있음)은 모델도 또렷한 말이 없다고 하면 받는 중에도 보이지 않고 버린다', async () => {
+    const reply = '{"clear":false,"lang":"ko","transcript":"여러분, 오늘 수업은 이것으로 마치고 다음 시간에 이어서 합시다.","translations":[{"lang":"vi","text":"Các em"}],"complete":true}';
+    const { pipeline, captions } = setup({}, async (_m, _w, _p, onPartial) => {
+      for (let i = 20; i <= reply.length; i += 20) onPartial?.(parsePartialSegment(reply.slice(0, i)));
+      await new Promise((r) => setTimeout(r, 300));
+      return parseSegmentResult(reply);
+    });
+    pipeline.enqueue('teacher', second(3), undefined, { speechSec: 3, doubtful: true });
+    await vi.runAllTimersAsync();
+    expect(captions).toHaveLength(0);
+  });
+
+  it('확실한 구간(배운 교사 목소리 크기)은 모델이 clear=false 라고 해도 자막으로 낸다', async () => {
+    const { pipeline, captions } = setup({}, async () => ({ clear: false, lang: 'ko', transcript: '조용히 하고 앞을 보세요.', translations: { vi: 'Các em trật tự.' } }));
+    pipeline.enqueue('teacher', second(3), undefined, { speechSec: 3, doubtful: false });
+    await vi.runAllTimersAsync();
+    expect(captions.filter((c) => c.final)).toHaveLength(1);
+  });
+
+  it('확실하지 않은 구간도 모델이 또렷하다고 하거나(clear=true) 판단이 없으면 자막으로 낸다', async () => {
+    const replies: SegmentResult[] = [
+      { clear: true, lang: 'ko', transcript: '교과서 32쪽을 펴세요.', translations: { vi: 'Mở sách trang 32.' } },
+      { lang: 'ko', transcript: '질문 있나요?', translations: { vi: 'Có câu hỏi không?' } },
+    ];
+    let n = 0;
+    const { pipeline, captions } = setup({}, async () => replies[n++]);
+    pipeline.enqueue('teacher', second(3), undefined, { speechSec: 3, doubtful: true });
+    await vi.runAllTimersAsync();
+    pipeline.enqueue('teacher', second(2), undefined, { speechSec: 2, doubtful: true });
+    await vi.runAllTimersAsync();
+    expect(captions.filter((c) => c.final).map((c) => c.transcript)).toEqual(['교과서 32쪽을 펴세요.', '질문 있나요?']);
+  });
+
+  it('밀려서 묶은 구간은 모두 확실하지 않을 때만 확실하지 않은 것으로 본다', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    let n = 0;
+    const { pipeline, captions } = setup({}, async () => {
+      n++;
+      if (n <= 2) await gate;
+      return { clear: false, lang: 'ko', transcript: `문장 ${n}`, translations: { vi: 'câu' } };
+    });
+    pipeline.enqueue('teacher', second(1), undefined, { speechSec: 1, doubtful: true });
+    pipeline.enqueue('teacher', second(1), undefined, { speechSec: 1, doubtful: true });
+    await vi.advanceTimersByTimeAsync(0); // 두 요청이 바쁜 동안
+    pipeline.enqueue('teacher', second(1), undefined, { speechSec: 1, doubtful: true });
+    pipeline.enqueue('teacher', second(1), undefined, { speechSec: 1, doubtful: false }); // 교사 목소리 → 묶음은 확실
+    release();
+    await vi.runAllTimersAsync();
+    expect(n).toBe(3);
+    expect(captions.filter((c) => c.final).map((c) => c.transcript)).toEqual(['문장 3']);
   });
 
   it('말소리가 없으면 자막을 내지 않지만 사용량에는 잡힌다', async () => {

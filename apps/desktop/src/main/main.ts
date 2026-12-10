@@ -575,10 +575,10 @@ function isUtterance(v: unknown): v is number {
 /** 화면이 보낸 구간 정보 (형식이 다르면 null) */
 function segmentInfo(v: unknown): SegmentInfo | null {
   if (typeof v !== 'object' || v === null) return null;
-  const { utterance, speechSec, endedAgoMs } = v as Record<string, unknown>;
+  const { utterance, speechSec, endedAgoMs, doubtful } = v as Record<string, unknown>;
   if (!isUtterance(utterance)) return null;
   const num = (x: unknown, max: number) => (typeof x === 'number' && Number.isFinite(x) ? Math.min(max, Math.max(0, x)) : 0);
-  return { utterance, speechSec: num(speechSec, 120), endedAgoMs: num(endedAgoMs, 10_000) };
+  return { utterance, speechSec: num(speechSec, 120), endedAgoMs: num(endedAgoMs, 10_000), doubtful: doubtful === true };
 }
 
 function isProvider(v: unknown): v is KeyProvider {
