@@ -186,6 +186,13 @@ const DOUBT_BELOW_VOICE_DB = 8;
  */
 const DOUBT_AFTER_SURE_MS = 6_000;
 /**
+ * 교사가 DOUBT_AFTER_SURE_MS 넘게 또렷하게 말하지 않다가 들린, 말소리가 이보다 짧은 구간 하나는 (교사 목소리 크기라도) 보내지 않는다.
+ * 칠판 앞에서 멀리 한 문장은 첫 낱말만 크게 들리고 나머지는 작아 걸러져, '모둠별로' 같은 조각만 엉뚱하게 번역되곤 했다
+ * (같은 소리로 한 실제 점검 4번 모두 이 조각이 나왔고, 한 번은 번역이 'В грудах, будфте'). 마이크 가까이에서 학생이 짧게 외친 말도 거른다.
+ * 그 뒤 이어지는 교사 말(이보다 긴 구간)은 그대로 보낸다. '작은 목소리도' 감도에서는 보지 않는다.
+ */
+const LONE_SHORT_SPEECH_SEC = 0.5;
+/**
  * 시끄러운 모둠 활동 중 말이 끝난 것 알기. 떠드는 소리가 교사 말의 쉼을 메워 '쉼'이 오지 않으면 최대 길이 가까이 가서야 잘려,
  * 짧은 문장은 말이 끝나고 2~3초 뒤에야 보내졌다 (실제 Gemini 점검).
  * 말을 시작할 때 최근 주변 소리의 NOISY_SHARE 이상이 말소리 문턱을 넘었으면(떠드는 소리가 쉼을 메우는 교실), 교사 목소리 크기(배운 크기와
@@ -510,6 +517,7 @@ export class Segmenter {
     const voiceBefore = this.voiceDb;
     let segment = this.keepSegment(frames, this.segGate, force);
     if (segment?.doubtful && voiceBefore !== null && this.quietTooLong()) segment = null;
+    if (segment && !segment.doubtful && voiceBefore !== null && segment.speechSec < LONE_SHORT_SPEECH_SEC && this.quietTooLong()) segment = null;
     // 주변 소리 크기에는 버린 구간과 보낸 구간 끝의 쉼을 넣는다 (교사 말은 넣지 않는다)
     for (const f of allFrames.slice(segment ? Math.max(bgSkip, keep) : bgSkip)) this.noteBackground(f.db);
     // 교사 목소리 크기로 들린 구간(또는 지금 목소리를 익힌 구간)이 끝난 때를 기억한다

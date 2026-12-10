@@ -279,6 +279,23 @@ describe('Segmenter', () => {
     expect(high.segments.map((s) => s.info.doubtful)).toEqual([false, true]);
   });
 
+  it('교사가 한동안 말하지 않다가 들린 아주 짧은 소리 하나는 교사 목소리 크기라도 보내지 않고, 이어지는 교사 말은 보낸다', () => {
+    // '빠르게' 속도는 0.35초 말소리부터 보낸다. speech(0.6) 은 말소리 0.384초로 잡힌다 (실제 점검의 조각과 같은 길이)
+    // 칠판 앞에서 멀리 한 문장의 첫 낱말만 크게 들리고 나머지는 문턱 아래로 작게 들림 → 첫 낱말 조각만 보내 엉뚱하게 번역되던 것
+    const board = run([quiet(1), speech(3), quiet(8), speech(0.6), speech(3, -45), quiet(1)], { voiceDb: -10, params: FAST_PARAMS });
+    expect(board.segments.map((s) => s.info.doubtful)).toEqual([false]);
+    // 짧은 소리 뒤 바로 교사가 또렷하게 이어 말하면 그 말은 보낸다
+    const then = run([quiet(1), speech(3), quiet(8), speech(0.6), quiet(0.6), speech(2), quiet(1)], { voiceDb: -10, params: FAST_PARAMS });
+    expect(then.segments).toHaveLength(2);
+    expect(then.segments[1].info.speechSec).toBeGreaterThan(1);
+    // 또렷한 말 바로 뒤의 짧은 대답('네')은 보낸다
+    const reply = run([quiet(1), speech(3), quiet(1), speech(0.6), quiet(1)], { voiceDb: -10, params: FAST_PARAMS });
+    expect(reply.segments).toHaveLength(2);
+    // '작은 목소리도' 감도에서는 보낸다
+    const high = run([quiet(1), speech(3), quiet(8), speech(0.6), quiet(1)], { voiceDb: -10, sensitivity: 'high', params: FAST_PARAMS });
+    expect(high.segments).toHaveLength(2);
+  });
+
   it('시끄러운 모둠 활동 중에는 떠드는 소리가 쉼을 메워도 교사 목소리가 끊기면 곧바로 보낸다 (조용한 교실에서는 작게 말한 곳에서 자르지 않는다)', () => {
     // 떠드는 소리: 교사 목소리(-10dB)보다 약 18dB 작고 쉬는 틈 없이 오르내리며, 큰 곳은 문턱을 넘는다 (예전에는 쉼으로 보지 않았다)
     const chatter = (sec: number): Piece => ({ sec, db: -28, p: 0.9, wobble: 5 });

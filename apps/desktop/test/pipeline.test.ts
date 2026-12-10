@@ -588,6 +588,29 @@ describe('Pipeline 잡음 거르기', () => {
     ]);
   });
 
+  it('받는 중 자막을 보여준 요청이 실패하면 그 자막을 거두고, 다시 보낸 답은 같은 자리에 쓴다 (번역 없는 조각이 남지 않는다)', async () => {
+    let n = 0;
+    const { pipeline, captions } = setup({}, async (_m, _w, _p, onPartial) => {
+      n++;
+      if (n === 1) {
+        onPartial?.({ lang: 'ko', transcript: '미국 지질조사국', translations: {} });
+        throw new ProviderError('server', '응답이 중간에 끊겼습니다');
+      }
+      if (n === 2) throw new ProviderError('server', 'Gemini 서버가 일시적으로 응답하지 않습니다');
+      return { lang: 'ko', transcript: '미국 지질조사국 천문지질학팀', translations: { vi: 'Nhóm địa chất thiên văn Hoa Kỳ' } };
+    });
+    pipeline.enqueue('teacher', second(2));
+    pipeline.enqueue('teacher', second(2), { id: 'next', seq: 99, ts: Date.now() }); // 따로 쓰이는 다음 구간
+    await vi.runAllTimersAsync();
+    const first = captions[0];
+    expect(first).toMatchObject({ final: false, transcript: '미국 지질조사국' });
+    expect(captions.some((c) => c.id === first.id && c.removed)).toBe(true);
+    const last = new Map(captions.map((c) => [c.id, c]));
+    const left = [...last.values()].filter((c) => !c.removed);
+    expect(left.find((c) => c.id === first.id)).toMatchObject({ final: true, seq: first.seq, transcript: '미국 지질조사국 천문지질학팀' });
+    expect(left.every((c) => c.final)).toBe(true);
+  });
+
   it('받는 중에 보여준 자막이 끝에 지어낸 글로 판단되면 지운다', async () => {
     const { pipeline, captions } = setup({}, async (_m, _w, _p, onPartial) => {
       onPartial?.({ lang: 'ko', transcript: '오늘', translations: {} });
