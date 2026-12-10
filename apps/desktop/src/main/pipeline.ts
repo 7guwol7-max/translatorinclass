@@ -313,7 +313,8 @@ export class Pipeline {
     try {
       await this.process(model, batch, startedAt, seq);
     } catch (error) {
-      this.handleError(model, batch, error);
+      // 다른 모델로 넘겨 받다 난 오류면 그 모델 탓이다 (처음 모델을 없는 모델·한도 소진으로 잘못 보면 며칠씩 안 쓰게 된다)
+      this.handleError(error instanceof ProviderError && error.model ? error.model : model, batch, error);
     } finally {
       this.inFlight--;
       this.lastNetAt = this.now();
@@ -559,7 +560,9 @@ export class Pipeline {
         pool.recordFailure(a.model);
         pool.recordSlow(a.model, this.now() - a.startedAt);
         if (leader === a) leader = null;
-        afterFailure(new ProviderError('server', message));
+        const err = new ProviderError('server', message);
+        err.model = a.model;
+        afterFailure(err);
       };
       const start = (model: string, counted: boolean) => {
         const a: Attempt = { model, ctrl: new AbortController(), startedAt: this.now(), firstAt: 0, done: false, timedOut: false, timer: null };
@@ -608,13 +611,14 @@ export class Pipeline {
               a.done = true;
               if (a.timer !== null) this.clearTimer(a.timer);
               const err = error instanceof ProviderError ? error : new ProviderError('other', String(error));
+              err.model = model;
               if (err.kind === 'aborted') {
                 quota.count(model); // 서버는 이미 처리했을 수 있어 사용량에 넣는다
                 return;
               }
               // 한도 초과(429)·잘못된 키·연결 실패는 사용량에 잡히지 않는다
               if (!NOT_COUNTED.has(err.kind)) quota.count(model);
-              if (FAILOVER.has(err.kind)) pool.recordFailure(model);
+              if (FAILOVER.has(err.kind)) pool.recordFailure(model, err.kind === 'network' ? 'network' : 'server');
               if (leader === a) leader = null;
               // 연결·서버 오류면 아직 안 써 본 다른 모델로 바로 넘긴다
               afterFailure(err);
