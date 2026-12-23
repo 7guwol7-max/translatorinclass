@@ -84,7 +84,9 @@ function armFade(ms: number): void {
   stack.classList.remove('faded');
   clearTimeout(fadeTimer);
   fadeTimer = setTimeout(() => {
-    if (!frame.classList.contains('moving')) stack.classList.add('faded');
+    // 옮기는 중이면 지금은 그대로 두고, 옮기기가 끝나면 다시 센다 (unreveal)
+    if (frame.classList.contains('moving')) revealed = true;
+    else stack.classList.add('faded');
   }, ms);
 }
 

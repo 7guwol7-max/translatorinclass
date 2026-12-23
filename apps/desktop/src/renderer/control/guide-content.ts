@@ -6,7 +6,7 @@
 export type GuideFigure = 'talk' | 'need' | 'key' | 'langs' | 'mic' | 'class' | 'tools' | 'student' | 'link' | 'quota' | 'privacy';
 
 /** 이미 한 준비인지 보여 줄 항목 */
-export type GuideCheck = 'key' | 'langs' | 'mic';
+export type GuideCheck = 'key' | 'mic';
 
 export interface GuideChapter {
   id: string;
@@ -75,7 +75,6 @@ export const CHAPTERS: GuideChapter[] = [
       '수업에 자주 나오는 낱말은 {교과 용어집}에 적어 두면 그대로 번역돼요. 예: 광합성 = photosynthesis',
     ],
     go: { page: 'langs', label: '학생 언어 화면 열기' },
-    check: 'langs',
     setup: true,
   },
   {
@@ -214,7 +213,7 @@ export const TROUBLES: { q: string; a: string[] }[] = [
     q: '인터넷이나 마이크 연결이 끊겼어요',
     a: [
       '인터넷이 잠깐 끊긴 것은 그대로 두면 돼요. 연결되면 최근 1분 동안 한 말부터 이어서 자막이 나와요.',
-      '마이크가 빠지면 남은 마이크로 바꿔 들어요. 쓰던 마이크를 다시 꽂으면 그 마이크로 돌아가요.',
+      '마이크가 빠지면 남은 마이크로 바꿔 들어요. 쓰던 마이크를 다시 꽂으면 그 마이크로 돌아가고, 마이크가 하나뿐이면 다시 꽂을 때까지 기다려요.',
     ],
   },
   {

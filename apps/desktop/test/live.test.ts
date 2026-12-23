@@ -347,6 +347,34 @@ describe('LiveEngine', () => {
     expect(t.fallbacks[0].slot?.id).toMatch(/^live-/);
   });
 
+  it('교사가 학생 언어로 말하면(영어 수업) 답하지 않는 그 언어 세션은 기다리지 않고 받은 번역으로 확정한다', async () => {
+    const t = engineSetup({ studentLanguages: ['vi', 'en'] });
+    t.engine.start(['teacher']);
+    await vi.advanceTimersByTimeAsync(0);
+    const say = async (id: number, lang: string, text: string, vietnamese: string, english = '') => {
+      t.speak('teacher', id, 2);
+      t.conn('vi').h.onInput(text, lang, false);
+      t.engine.segment('teacher', id, second(2));
+      t.engine.end('teacher', id);
+      await vi.advanceTimersByTimeAsync(300);
+      t.conn('vi').h.onOutput(vietnamese, false);
+      t.conn('vi').h.onTurnEnd();
+      if (english) {
+        await vi.advanceTimersByTimeAsync(1_000); // 이 세션은 조금 늦다
+        t.conn('en').h.onOutput(english, false);
+        t.conn('en').h.onTurnEnd();
+      }
+      await vi.advanceTimersByTimeAsync(6_000);
+    };
+    for (let id = 1; id <= 4; id++) await say(id, 'en', `Please open your book to page ${id}.`, `Hãy mở sách trang ${id}.`);
+    expect(t.fallbacks).toHaveLength(0);
+    expect(t.finals().map((c) => c.translations.vi)).toEqual([1, 2, 3, 4].map((id) => `Hãy mở sách trang ${id}.`));
+    expect(t.engine.status().state).toBe('on');
+    // 한국어 말에 언어 표시가 잘못 붙어 와도 영어 번역을 빠뜨리지 않는다
+    await say(5, 'en', '오늘은 영어로 인사해 볼게요.', 'Hôm nay chúng ta chào bằng tiếng Anh.', 'Today we will greet in English.');
+    expect(t.finals().at(-1)!.translations).toEqual({ vi: 'Hôm nay chúng ta chào bằng tiếng Anh.', en: 'Today we will greet in English.' });
+  });
+
   it('받아쓰기만 오고 번역이 하나도 없으면 기존 방식이 같은 자리를 다시 쓴다', async () => {
     const t = engineSetup();
     t.engine.start(['teacher']);

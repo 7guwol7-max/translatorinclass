@@ -85,6 +85,46 @@ describe('인터넷이 잠깐 끊김', () => {
     expect(t.quota.used('a')).toBeLessThanOrEqual(2);
   });
 
+  it('1분 넘게 끊겨도 최근 1분 동안 이어서 한 말은 모두 낸다 (한 묶음에 든 오래된 말 때문에 새 말까지 버리지 않는다)', async () => {
+    const heard: number[] = [];
+    const t = setup(['a', 'b', 'c'], async () => ko('문장이에요.', 'câu'), {}, {
+      transcribe: async (_model, wav) => {
+        if (Date.now() < online) throw new ProviderError('network', 'fetch failed');
+        // 구간마다 다른 값으로 채워 두어 어느 말이 닿았는지 본다
+        const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+        for (let at = 44; at + 1 < wav.byteLength; at += 3_200) heard.push(Math.round(view.getInt16(at, true) / 32));
+        return ko('문장이에요.', 'câu');
+      },
+    });
+    const outage = 75;
+    const online = Date.now() + outage * 1_000;
+    for (let sec = 3; sec <= outage; sec += 3) {
+      await vi.advanceTimersByTimeAsync(3_000);
+      t.pipeline.enqueue('teacher', second(3).fill((sec * 32) / 32768));
+    }
+    await vi.advanceTimersByTimeAsync(10_000);
+    const missing = Array.from({ length: outage / 3 }, (_v, i) => (i + 1) * 3).filter((sec) => outage - sec < 58 && !heard.includes(sec));
+    expect(missing).toEqual([]);
+  });
+
+  it('서버에 닿지 못한 요청은 남은 시간 계산에 넣지 않는다', async () => {
+    const run = async (offlineMs: number) => {
+      const online = Date.now() + offlineMs;
+      const t = setup(['a', 'b', 'c'], async () => {
+        if (Date.now() < online) throw new ProviderError('network', 'fetch failed');
+        return ko('문장이에요.', 'câu');
+      }, { dailyRequestLimit: 500 });
+      for (let i = 0; i < 60; i++) {
+        await vi.advanceTimersByTimeAsync(3_000);
+        t.pipeline.enqueue('teacher', second(3));
+      }
+      await vi.advanceTimersByTimeAsync(3_000);
+      return t.pipeline.quotaStatus().minutesLeft;
+    };
+    const normal = await run(0);
+    expect(await run(120_000)).toBeGreaterThanOrEqual(normal * 0.9);
+  });
+
   it('1분 넘게 끊기면 오래된 말은 버린다 (뒤늦은 자막이 쏟아지지 않게)', async () => {
     const t = setup(['a'], async () => { throw new ProviderError('network', 'fetch failed'); });
     t.pipeline.enqueue('teacher', second(1));
@@ -126,6 +166,20 @@ describe('끊긴 문장 이어 붙이기', () => {
     expect(t.screen().map((c) => c.translations.vi)).toEqual(['Hôm nay chúng ta học quang hợp của thực vật', 'Ai có câu hỏi hãy giơ tay.']);
   });
 
+  it('이어 붙인 문장의 답에 빠진 언어가 있으면 앞서 보여 준 번역은 남긴다', async () => {
+    for (const [second_, kept] of [[{ vi: 'Hôm nay học quang hợp của thực vật.' }, 'Hôm nay học quang hợp của thực vật.'], [{}, 'Hôm nay của thực vật']] as [Record<string, string>, string][]) {
+      const t = setup(['a'], async (n) => (n === 1
+        ? { lang: 'ko', transcript: '오늘은 식물의', translations: { vi: 'Hôm nay của thực vật', zh: '今天我们学习植物的' }, complete: false }
+        : { lang: 'ko', transcript: '광합성을 배워요.', translations: second_, complete: true }), { studentLanguages: ['vi', 'zh'] });
+      t.pipeline.enqueue('teacher', second(1));
+      await vi.advanceTimersByTimeAsync(100);
+      t.pipeline.enqueue('teacher', second(1));
+      await vi.advanceTimersByTimeAsync(100);
+      expect(t.screen()).toHaveLength(1);
+      expect(t.screen()[0]).toMatchObject({ transcript: '오늘은 식물의 광합성을 배워요.', translations: { vi: kept, zh: '今天我们学习植物的' } });
+    }
+  });
+
   it('판단 기준: 앞 번역의 낱말이 남아 있으면 이어진 말', () => {
     expect(keepsPrevious({ ru: 'Сегодня мы будем изучать фотосинтез' }, { ru: 'Сегодня мы будем изучать фотосинтез растений.' })).toBe(true);
     expect(keepsPrevious({ ru: 'Сегодня мы будем изучать фотосинтез' }, { ru: 'Поднимите руку, у кого есть вопросы.' })).toBe(false);
@@ -135,12 +189,16 @@ describe('끊긴 문장 이어 붙이기', () => {
 });
 
 describe('한도', () => {
-  it('배운 하루 한도에 닿아도 미리 막지 않고, 넘겨도 받아 주면 배운 값을 버린다 (결제를 연결했거나 키를 바꾼 경우)', () => {
+  it('배운 하루 한도에 닿아도 미리 막지 않고, 그보다 많이 답해 주면 배운 값을 버린다 (결제를 연결했거나 키를 바꾼 경우)', () => {
     const quota = quotaWith({ daily: 1000, perMinute: 60 }, { day: '2026-10-11', used: { a: 19 }, limits: { a: { daily: 20 } } });
-    quota.count('a');
-    expect(quota.used('a')).toBe(20);
+    // 실패하거나 중간에 끊은 요청은 받아 준 것인지 알 수 없다: 배운 값을 그대로 둔다
+    for (let i = 0; i < 5; i++) quota.count('a');
+    expect(quota.used('a')).toBe(24);
+    expect(quota.limits('a').daily).toBe(20);
     expect(quota.isExhausted('a')).toBe(false);
-    quota.count('a');
+    for (let i = 0; i < 20; i++) quota.count('a', true);
+    expect(quota.limits('a').daily).toBe(20);
+    quota.count('a', true);
     expect(quota.limits('a').daily).toBe(1000);
     quota.markExhausted('a');
     expect(quota.isExhausted('a')).toBe(true);

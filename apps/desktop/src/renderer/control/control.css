@@ -112,6 +112,7 @@ body[data-page="live"] .session-btn { display: none; } /* 수업 화면에는 �
 .status { display: inline-flex; align-items: center; gap: 8px; font-size: 13.5px; font-weight: 600; color: var(--muted); white-space: nowrap; }
 .status i { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
 .status.on { color: var(--ok); }
+.status.lost { color: var(--danger); }
 .meters { display: flex; flex-direction: column; gap: 6px; }
 .meter { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted); }
 .meter i { position: relative; flex: 1; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; }

@@ -382,6 +382,55 @@ describe('Segmenter', () => {
     expect(quiet.slice(-3).every((n) => n > 0)).toBe(true);
   });
 
+  it('작게 말한 동안 낮게 다시 맞췄어도, 원래 크기로 돌아온 말은 짧아도 주변이 시끄러워도 모두 받는다', () => {
+    const talk = readWav(path.join(root, 'test/fixtures/speech-ko.wav'));
+    const scaled = (pcm: Float32Array, db: number) => pcm.map((v) => v * 10 ** (db / 20));
+    const real = talkAt(repeat(2, 0), { hold: true }).voice!;
+    // 여럿이 떠드는 소리: 같은 말소리 넷을 어긋나게 겹쳐 교사보다 9dB 작게
+    const mixed = new Float32Array(16 * SR);
+    for (const offset of [0.3, 0.9, 1.4, 2.1]) for (let i = 0; i < mixed.length; i++) mixed[i] += talk[(i + Math.round(offset * SR)) % talk.length] / 2;
+    const chatter = scaled(mixed, -9);
+    const over = (pcm: Float32Array, sec: number) => Float32Array.from({ length: Math.round(sec * SR) }, (_v, i) => (pcm[i] ?? 0) + chatter[i % chatter.length]);
+    const after = (say: () => Float32Array) => {
+      const sent: number[] = [];
+      const saved: number[] = [];
+      const seg = new Segmenter({ params: FAST_PARAMS, detector: loadVad(), voiceDb: real, onSegment: () => sent[sent.length - 1]++, onVoiceLevel: (db) => saved.push(db) });
+      const push = (pcm: Float32Array, gap: number) => {
+        sent.push(0);
+        seg.push(pcm);
+        seg.push(new Float32Array(Math.round(gap * SR)));
+      };
+      seg.push(new Float32Array(SR));
+      for (let i = 0; i < 3; i++) push(talk, 1.5);
+      for (let i = 0; i < 6; i++) push(scaled(talk, -14), 1.5);
+      expect(seg.voiceLevel()!).toBeLessThan(real - 8); // 낮게 다시 맞췄다
+      const from = sent.length;
+      for (let i = 0; i < 9; i++) push(say(), 0);
+      return { sent: sent.slice(from), voice: seg.voiceLevel()!, saved };
+    };
+    const short = after(() => Float32Array.from({ length: 8 * SR }, (_v, i) => (i < SR ? talk[i] : 0))); // 1초짜리 말을 8초마다
+    expect(short.sent.every((n) => n > 0)).toBe(true);
+    const noisy = after(() => over(talk, 7));
+    expect(noisy.sent.every((n) => n > 0)).toBe(true);
+    for (const r of [short, noisy]) {
+      expect(r.voice).toBeGreaterThan(real - 8); // 기준도 원래 크기로 돌아온다
+      expect(r.saved.every((db) => db > real - 8)).toBe(true); // 잘못 낮춘 크기는 저장하지 않는다
+    }
+  });
+
+  it('마이크 시험에서는 처음 한 문장이 유난히 컸어도 그 뒤 평소 목소리로 다시 맞춰 바로 기억한다', () => {
+    const talk = readWav(path.join(root, 'test/fixtures/speech-ko.wav'));
+    const saved: number[] = [];
+    const seg = new Segmenter({ params: FAST_PARAMS, detector: loadVad(), calibrating: true, onSegment: () => undefined, onVoiceLevel: (db) => saved.push(db) });
+    seg.push(new Float32Array(SR));
+    for (const gain of [0, ...repeat(6, -14)]) {
+      seg.push(talk.map((v) => v * 10 ** (gain / 20)));
+      seg.push(new Float32Array(Math.round(1.5 * SR)));
+    }
+    expect(saved[saved.length - 1]).toBeLessThan(saved[0] - 10);
+    expect(saved[saved.length - 1]).toBeCloseTo(seg.voiceLevel()!, 0);
+  });
+
   it('다시 맞춘 크기는 8번 확인될 때까지 저장하지 않고 Live 로도 보내지 않는다', () => {
     const talk = readWav(path.join(root, 'test/fixtures/speech-ko.wav')).map((v) => v * 10 ** (-14 / 20));
     const real = talkAt(repeat(2, -14), { hold: true }).voice!;

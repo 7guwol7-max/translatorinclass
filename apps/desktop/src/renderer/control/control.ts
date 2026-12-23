@@ -390,8 +390,8 @@ function renderLive(status: LiveStatus): void {
 function renderLatency(ms: number | null): void {
   const live = liveStatus?.state === 'on' ? 'Live 모드: ' : '';
   const text = listening && ms !== null ? `${live}말이 끝나고 약 ${(ms / 1000).toFixed(1)}초 뒤 번역이 보여요` : '';
-  // 목소리를 익히는 동안과 막 익힌 뒤 잠깐은 그 안내를 그대로 둔다
-  if (!listening || voiceLearning) return;
+  // 목소리를 익히는 동안과 막 익힌 뒤 잠깐, 마이크를 기다리는 동안은 그 안내를 그대로 둔다
+  if (!listening || voiceLearning || waitingForMic) return;
   $('heroSub').textContent =
     performance.now() - voiceLearnedAt < 10_000 ? VOICE_LEARNED_NOTE : text || LISTENING_NOTE;
 }
@@ -540,6 +540,14 @@ function renderListening(): void {
   $('stateText').textContent = starting ? '시작하는 중' : learning ? '목소리 익히는 중' : listening ? '듣는 중' : '대기 중';
   $('bigStart').classList.toggle('stop', listening);
   $('skipVoiceLearn').classList.toggle('hidden', !learning);
+  if (listening && waitingForMic) {
+    $('state').className = 'status lost';
+    $('stateText').textContent = '마이크 없음';
+    $('heroTitle').textContent = '마이크를 꽂아 주세요';
+    $('heroSub').textContent = '연결된 마이크가 없어요. 꽂으면 이어서 자막을 띄워요.';
+    renderLatency(null);
+    return;
+  }
   if (learning) {
     $('heroTitle').textContent = '선생님 목소리를 익히는 중이에요';
     $('heroSub').textContent = voiceLearning?.hinted
@@ -557,7 +565,7 @@ function renderListening(): void {
 
 /** 사용 방법의 준비 항목 가운데 이미 마친 것 */
 function renderGuideDone(): void {
-  markGuideDone({ key: hasGeminiKey, langs: settings.onboarded, mic: voiceLevelFor(settings.teacherMicId) !== null });
+  markGuideDone({ key: hasGeminiKey, mic: voiceLevelFor(settings.teacherMicId) !== null });
 }
 
 // ── 소리 크기 막대 ─────────────────────────────────────────────
@@ -653,10 +661,20 @@ function inTurn(work: () => Promise<void>): Promise<void> {
 /** 지금 듣는 마이크 (저장된 마이크가 빠져 있으면 설정과 다르다) */
 let usingTeacherMic = '';
 let usingStudentMic = '';
+/** '기본 마이크'로 듣는 중이면 그때 실제로 연 장치 */
+let openedDefaultMic = '';
+/** 기본 마이크로 듣다가 빠진 장치: 다시 꽂혀 기본 마이크가 되면 돌아간다 */
+let lostDefaultMic = '';
+/** 수업 중인데 쓸 마이크가 하나도 없어 꽂기를 기다리는 중 */
+let waitingForMic = false;
+
+async function audioInputs(): Promise<MediaDeviceInfo[]> {
+  return (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audioinput');
+}
 
 async function startCaptures(): Promise<void> {
   // 저장된 마이크가 빠져 있으면: 교사 마이크는 기본 마이크로, 학생 마이크는 건너뛴다
-  const devices = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audioinput');
+  const devices = await audioInputs();
   const present = new Set(devices.map((d) => d.deviceId));
   noteDefaultMic(devices);
   let teacherMic = settings.teacherMicId;
@@ -680,6 +698,8 @@ async function startCaptures(): Promise<void> {
     studentMic = '';
   }
   usingTeacherMic = teacherMic;
+  openedDefaultMic = teacherMic === '' ? defaultMicId : '';
+  if (openedDefaultMic === lostDefaultMic) lostDefaultMic = '';
   if (studentMic && studentMic !== teacherMic) specs.push({ deviceId: studentMic, channel: 'student', meter: 'student' });
   for (const spec of specs) {
     let warmAt = 0;
@@ -752,6 +772,13 @@ async function restartCaptures(message: string): Promise<void> {
     await inTurn(async () => {
       if (phase !== 'on') return;
       await stopCaptures();
+      waitingForMic = (await audioInputs()).length === 0;
+      if (waitingForMic) {
+        // 하나뿐인 마이크가 빠졌다: 수업을 끝내지 않고 다시 꽂기를 기다린다 (devicesChanged)
+        renderListening();
+        note('error', '연결된 마이크가 없어 자막을 만들지 못합니다. 마이크를 꽂으면 이어서 듣습니다.');
+        return;
+      }
       await startCaptures();
       renderListening();
       note('info', message);
@@ -764,9 +791,11 @@ async function restartCaptures(message: string): Promise<void> {
 /** 수업 중에 마이크가 빠짐: 남은 마이크로 이어 간다 */
 async function micLost(): Promise<void> {
   if (phase !== 'on') return;
-  note('warn', '마이크 연결이 끊겼습니다. 남은 마이크로 이어서 듣습니다.');
+  note('warn', '마이크 연결이 끊겼습니다. 다른 마이크를 찾습니다.');
   await new Promise((done) => setTimeout(done, 500)); // Windows 가 장치 목록을 고칠 시간
-  await restartCaptures('마이크를 다시 연결했습니다.');
+  // 돌아갈 곳은 빠진 그 마이크뿐이다: 기본 마이크가 바뀔 때마다 따라가면, 수업 중에 꽂은 헤드셋이 잘 되던 마이크를 밀어낸다
+  if (openedDefaultMic !== '' && !(await audioInputs()).some((d) => d.deviceId === openedDefaultMic)) lostDefaultMic = openedDefaultMic;
+  await restartCaptures('연결된 마이크로 이어서 듣습니다.');
 }
 
 /** 마이크를 꽂거나 뺌: 목록을 고치고, 빠졌던 마이크가 돌아왔으면 그 마이크로 돌아간다 */
@@ -775,8 +804,12 @@ const devicesChanged = debounce(() => {
     const mics = await renderMics();
     renderQuick();
     const back = (wanted: string, using: string) => wanted !== '' && wanted !== using && mics.some((m) => m.deviceId === wanted);
-    if (phase === 'on' && (back(settings.teacherMicId, usingTeacherMic) || (usingStudentMic === '' && back(settings.studentMicId, usingStudentMic)))) {
-      await restartCaptures('설정한 마이크가 다시 연결돼 그 마이크로 듣습니다.');
+    if (phase !== 'on') return;
+    const defaultBack = settings.teacherMicId === '' && lostDefaultMic !== '' && defaultMicId === lostDefaultMic;
+    if (waitingForMic) {
+      if (mics.length > 0) await restartCaptures('마이크가 연결돼 이어서 듣습니다.');
+    } else if (defaultBack || back(settings.teacherMicId, usingTeacherMic) || (usingStudentMic === '' && back(settings.studentMicId, usingStudentMic))) {
+      await restartCaptures('쓰던 마이크가 다시 연결돼 그 마이크로 듣습니다.');
     }
   })();
 }, 1_000);
@@ -813,7 +846,7 @@ async function start(): Promise<void> {
     listening = true;
     phase = 'on';
     note('info', voiceLearning ? '듣기 시작. 이 마이크로는 처음이라 선생님 목소리부터 익힙니다' : '듣기 시작');
-    if (!settings.consentAcknowledged) note('warn', '학생·보호자 동의 안내를 아직 확인하지 않았어요. 사용 방법의 개인정보 항목을 읽어 주세요.');
+    if (!settings.consentAcknowledged) note('warn', '학생·보호자 동의 안내를 아직 확인하지 않았어요. 사용 방법에서 처음 설정 다시 하기를 눌러 첫 단계에 표시해 주세요.');
   } finally {
     if (phase === 'starting') phase = 'idle';
     renderListening();
@@ -843,6 +876,8 @@ async function stop(reason?: string): Promise<void> {
     await inTurn(stopCaptures); // 남은 말을 먼저 보내고
     saveVoiceLevels();
     voiceLearnedAt = -Infinity;
+    waitingForMic = false;
+    lostDefaultMic = '';
     await api.stopSession();
   } finally {
     listening = false;
@@ -1124,6 +1159,7 @@ function openWizard(step = 0): void {
   void stopMicTest();
   wizKeyOk = hasGeminiKey;
   $('wizard').classList.remove('hidden');
+  tour?.close(); // 안내를 보다가 시작을 눌러 열렸으면 안내는 닫는다
   syncModal();
   $<HTMLInputElement>('wizConsent').checked = settings.consentAcknowledged;
   wizGo(step);
@@ -1227,7 +1263,10 @@ async function startWizMic(): Promise<void> {
 async function stopWizMic(): Promise<void> {
   const c = wizCapture;
   wizCapture = null;
-  if (c) await c.stop();
+  if (c) {
+    await c.stop();
+    saveVoiceLevels();
+  }
   clearLevel(wizView);
 }
 
@@ -1290,7 +1329,7 @@ function openTour(): void {
 function tourClosed(): void {
   syncModal();
   if (!settings.guideSeen) void save({ guideSeen: true });
-  if (!settings.onboarded) openWizard(0);
+  if (!settings.onboarded && $('wizard').classList.contains('hidden')) openWizard(0);
 }
 
 function bindGuide(): void {
@@ -1327,7 +1366,10 @@ function micTestResult(voiceDb: number | null): string {
 async function stopMicTest(): Promise<void> {
   const c = micTest;
   micTest = null;
-  if (c) await c.stop();
+  if (c) {
+    await c.stop();
+    saveVoiceLevels(); // 곧바로 수업을 시작해도 방금 들은 크기를 쓰게
+  }
   clearLevel(micTestView);
   $('micTest').textContent = '마이크 시험하기';
 }
@@ -1342,7 +1384,7 @@ function bindMicTest(): void {
       return;
     }
     if (phase !== 'idle') {
-      $('micTestNote').textContent = '수업 중에는 위쪽 막대로 소리 크기를 볼 수 있어요.';
+      $('micTestNote').textContent = '수업 중에는 왼쪽 아래 막대로 소리 크기를 볼 수 있어요.';
       return;
     }
     micTestPeak = -90;
@@ -1427,7 +1469,13 @@ function bind(): void {
   });
   $<HTMLInputElement>('manualModel').addEventListener('change', (e) => void save({ geminiModelMode: (e.target as HTMLInputElement).checked ? 'manual' : 'auto' }));
 
-  $<HTMLSelectElement>('teacherMic').addEventListener('change', (e) => void save({ teacherMicId: (e.target as HTMLSelectElement).value }));
+  $<HTMLSelectElement>('teacherMic').addEventListener('change', async (e) => {
+    const teacherMicId = (e.target as HTMLSelectElement).value;
+    const testing = micTest !== null;
+    if (testing) await stopMicTest(); // 앞 마이크를 시험하던 것은 끝낸다
+    await save({ teacherMicId });
+    if (testing) $('micTestNote').textContent = '마이크를 바꿨어요. 마이크 시험하기를 다시 눌러 주세요.';
+  });
   $<HTMLSelectElement>('studentMic').addEventListener('change', (e) => void save({ studentMicId: (e.target as HTMLSelectElement).value }));
   $('refreshMics').addEventListener('click', () => void renderMics());
 

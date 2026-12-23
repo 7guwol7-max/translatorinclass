@@ -51,6 +51,8 @@ export class QuotaTracker {
   private sent = new Map<string, number[]>();
   private backoffUntil = new Map<string, number>();
   private exhausted = new Set<string>();
+  /** 오늘 이 프로그램을 켠 뒤 모델이 실제로 답한 수 */
+  private answered = new Map<string, number>();
 
   constructor(
     private readonly store: QuotaStore,
@@ -71,6 +73,7 @@ export class QuotaTracker {
       const limits = Object.fromEntries(Object.entries(this.state.limits ?? {}).flatMap(([m, l]) => (l.daily !== undefined ? [[m, { daily: l.daily }]] : [])));
       this.state = { day: today, used: {}, limits };
       this.exhausted.clear();
+      this.answered.clear();
       this.store.save(this.state);
     }
   }
@@ -118,14 +121,19 @@ export class QuotaTracker {
     this.sent.get(model)?.pop();
   }
 
-  /** 한도에 잡히는 요청 하나 (성공, 또는 429 가 아닌 실패) */
-  count(model: string): void {
+  /** 한도에 잡히는 요청 하나 (성공, 또는 429 가 아닌 실패). answered: Google 이 실제로 답을 준 요청 */
+  count(model: string, answered = false): void {
     this.roll();
     const used = (this.state.used[model] ?? 0) + 1;
     this.state.used[model] = used;
-    // 배운 하루 한도를 넘겨도 받아 주면 한도가 올라간 것이다 (결제 연결 등): 배운 값을 버린다
-    const learned = this.state.limits?.[model];
-    if (learned?.daily !== undefined && used > learned.daily) delete learned.daily;
+    // 배운 하루 한도보다 많이 답해 주면 한도가 올라간 것이다 (결제 연결 등): 배운 값을 버린다.
+    // 실패하거나 중간에 끊은 요청은 받아 준 것인지 알 수 없어 세지 않는다
+    if (answered) {
+      const n = (this.answered.get(model) ?? 0) + 1;
+      this.answered.set(model, n);
+      const learned = this.state.limits?.[model];
+      if (learned?.daily !== undefined && n > learned.daily) delete learned.daily;
+    }
     this.store.save(this.state);
   }
 
@@ -177,6 +185,7 @@ export class QuotaTracker {
     this.sent.clear();
     this.backoffUntil.clear();
     this.exhausted.clear();
+    this.answered.clear();
     this.store.save(this.state);
   }
 

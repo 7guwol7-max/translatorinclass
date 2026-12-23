@@ -477,8 +477,11 @@ export class LiveEngine {
     if (!lang) lang = ch.channel === 'teacher' ? 'ko' : guessLanguage(u.transcript, ['ko', ...langs]);
     if (!lang && ch.channel === 'auto') return null;
     const speaker = speakerFor(ch.channel, lang);
+    // 교사가 학생 언어로 말하면(영어 수업 등) 그 언어 세션은 옮길 것이 없어 답하지 않는다: 기다리지 않는다 (번역이 왔으면 쓴다)
+    const guessed = guessLanguage(u.transcript, ['ko', ...langs]);
+    const spoken = guessed === 'ko' ? 'ko' : u.lang || guessed;
     const needed = speaker === 'teacher'
-      ? liveTargets(ch.channel, langs).filter((t) => t !== 'ko')
+      ? liveTargets(ch.channel, langs).filter((t) => t !== 'ko' && (t !== spoken || Boolean(u.outputs[t]?.trim())))
       : lang === 'ko' ? [] : ['ko'];
     const translations: Record<string, string> = {};
     for (const t of needed) {

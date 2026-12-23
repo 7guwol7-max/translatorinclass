@@ -151,7 +151,7 @@ const RELEARN_WINDOW_MS = 60_000;
  * 이번 수업에서 배운 크기의 목소리를 이만큼 넘게 들었으면 그 크기가 맞는 것이다. 그 뒤에 거듭 들리는 작은 말은
  * 학생이 말하거나 교사가 멀리 간 것일 때가 많아, 훨씬 오래 이어질 때만 다시 맞춘다.
  */
-const RELEARN_TRUSTED_AFTER = 5;
+const RELEARN_TRUSTED_AFTER = 8;
 const RELEARN_COUNT_TRUSTED = 10;
 const RELEARN_WINDOW_TRUSTED_MS = 120_000;
 /**
@@ -286,6 +286,8 @@ export class Segmenter {
   private sureCount = 0;
   /** 어긋난 크기를 다시 맞춘 뒤 확인하는 중 */
   private confirming = false;
+  /** 다시 맞추기 전에 알던 목소리 크기 (confirming 동안만 본다) */
+  private beforeRelearn = 0;
   private lowCloseLevels: { frame: number; level: number }[] = [];
   /** 길어서 자른 곳과 그때의 문턱 */
   private lengthCut: { frame: number; gate: number } | null = null;
@@ -616,12 +618,14 @@ export class Segmenter {
     if (stdDev(dbs) < STEADY_NOISE_STD_DB) return null;
     const range = percentile(dbs, 0.9) - percentile(dbs, 0.1);
     if (range < BABBLE_RANGE_DB && (this.voiceDb === null || level < this.voiceDb - BABBLE_BELOW_VOICE_DB)) return null;
+    // 낮게 다시 맞춘 뒤 그 전에 알던 크기의 말이 들리면 교사가 원래대로 말하는 것이다 (작게 말하다 돌아옴): 짧거나 주변이 시끄러워도 받고, 크기도 따라 올린다
+    const asBefore = this.confirming && level >= this.beforeRelearn - DOUBT_BELOW_VOICE_DB;
     // 배우기 전의 목소리 크기로 판단한다 (이 구간으로 처음 배우는 경우도 확실하지 않음)
     const doubtful =
-      this.voiceDb === null || level < this.voiceDb - DOUBT_BELOW_VOICE_DB || (this.confirming && !this.looksClose(frames, level, speechSec));
+      this.voiceDb === null || level < this.voiceDb - DOUBT_BELOW_VOICE_DB || (this.confirming && !asBefore && !this.looksClose(frames, level, speechSec));
     // 목소리는 교사 목소리 크기 근처의 또렷한 말로만 배운다: 한참 작은 소리(멀리서 떠드는 소리)로 배우면 기준이 내려가 잡담을 더 받게 된다
     const clearSpeech = speechSec >= LEARN_MIN_SPEECH_SEC && range >= LEARN_MIN_RANGE_DB;
-    if (this.voiceDb !== null ? clearSpeech && !doubtful : this.opts.calibrating === true ? clearSpeech : this.looksClose(frames, level, speechSec)) {
+    if (this.voiceDb !== null ? (clearSpeech || asBefore) && !doubtful : this.opts.calibrating === true ? clearSpeech : this.looksClose(frames, level, speechSec)) {
       this.learnVoice(level);
     }
     const out = new Float32Array(frames.length * FRAME);
@@ -706,9 +710,12 @@ export class Segmenter {
     const recent = this.lowCloseLevels.slice(-count).map((l) => l.level);
     if (recent.length < count || Math.max(...recent) - Math.min(...recent) > RELEARN_SPREAD_DB) return;
     this.lowCloseLevels = [];
+    if (!this.confirming) this.beforeRelearn = this.voiceDb;
     this.voiceDb = Math.round(percentile(recent, 0.5) * 10) / 10;
     this.sureCount = 0;
-    this.confirming = true;
+    // 마이크 시험에서는 말하는 사람이 교사이므로 확인을 기다리지 않고 바로 기억한다
+    this.confirming = this.opts.calibrating !== true;
+    if (!this.confirming) this.opts.onVoiceLevel?.(this.voiceDb);
     this.voiceCount = 1; // 다시 맞춘 크기는 처음처럼 빨리 따라간다
     this.lastSureFrame = this.framesSeen;
   }

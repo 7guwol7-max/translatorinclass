@@ -149,10 +149,12 @@ events.addEventListener('error', () => {
   $('closed').classList.toggle('hidden', !closed);
 });
 events.addEventListener('config', (e) => {
+  // 다시 연결되거나 선생님이 언어를 바꿔도, 지난 자막을 읽던 학생은 그 자리에 둔다
+  const follow = atBottom();
   languages = (JSON.parse((e as MessageEvent<string>).data) as { languages: StudentLanguage[] }).languages;
   renderLanguages();
   renderAll();
-  toBottom();
+  if (follow) toBottom();
 });
 // 연결할 때마다 지금 있는 자막 전체를 받는다 (끊긴 사이에 지워진 자막이 남지 않게)
 events.addEventListener('history', (e) => {

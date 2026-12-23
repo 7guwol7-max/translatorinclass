@@ -137,6 +137,8 @@ interface QueueItem {
   avoid?: string;
   /** 구간이 들어온 시각 = 말이 끝난 직후 (자막 지연 계산 기준) */
   enqueuedAt: number;
+  /** 묶은 구간 가운데 가장 나중에 한 말의 시각 (인터넷이 끊겼을 때 얼마나 지난 말인지) */
+  newestAt: number;
   slot?: CaptionSlot;
 }
 
@@ -180,7 +182,8 @@ export class Pipeline {
     if (pcm.length === 0) return;
     const endedAgo = Math.min(MAX_ENDED_AGO_MS, Math.max(0, meta.endedAgoMs ?? 0));
     const speechSec = meta.speechSec !== undefined && meta.speechSec > 0 ? Math.min(meta.speechSec, durationSec(pcm)) : durationSec(pcm);
-    this.queue.push({ channel, pcm, speechSec, doubtful: meta.doubtful === true, retried: false, enqueuedAt: slot?.endedAt ?? this.now() - endedAgo, slot });
+    const enqueuedAt = slot?.endedAt ?? this.now() - endedAgo;
+    this.queue.push({ channel, pcm, speechSec, doubtful: meta.doubtful === true, retried: false, enqueuedAt, newestAt: enqueuedAt, slot });
     let total = this.queue.reduce((n, q) => n + durationSec(q.pcm), 0);
     let dropped = 0;
     while (total > MAX_QUEUE_SEC && this.queue.length > 1) {
@@ -572,7 +575,8 @@ export class Pipeline {
       shownOwn = own;
     }
 
-    let translations = keep(result);
+    // 이어 붙인 문장의 새 답에 빠진 언어가 있으면 앞서 보여 준 번역이라도 남긴다
+    let translations = { ...joined?.translations, ...keep(result) };
     if (translator) {
       emit(result, joined?.translations ?? {}, false); // 받아쓰기는 Claude 번역을 기다리지 않고 먼저 보여준다
       try {
@@ -753,7 +757,7 @@ export class Pipeline {
               }
               a.done = true;
               if (a.timer !== null) this.clearTimer(a.timer);
-              quota.count(model);
+              quota.count(model, true);
               const total = this.now() - a.startedAt;
               pool.recordSuccess(model, a.firstAt ? a.firstAt - a.startedAt : total, total);
               this.offlineUntil = 0;
@@ -859,7 +863,8 @@ export class Pipeline {
       case 'network': {
         // 연결될 때까지 잠깐씩 다시 보내 본다 (모델 탓이 아니라 다른 모델로 바꿔도 같다)
         this.offlineUntil = this.now() + OFFLINE_RETRY_MS;
-        if (this.now() - batch.enqueuedAt < OFFLINE_KEEP_MS) {
+        this.requestTimes.pop(); // 서버에 닿지 않았다: '지금 속도로 몇 분' 계산에서 뺀다
+        if (this.now() - batch.newestAt < OFFLINE_KEEP_MS) {
           this.requeue(batch);
           this.schedule(OFFLINE_RETRY_MS);
         } else {
@@ -920,6 +925,7 @@ export class Pipeline {
     let retried = false;
     const avoid = this.queue[0].avoid;
     const enqueuedAt = this.queue[0].enqueuedAt;
+    let newestAt = enqueuedAt;
     let taken = 0;
     for (const item of this.queue) {
       const d = durationSec(item.pcm);
@@ -929,10 +935,11 @@ export class Pipeline {
       speechSec += item.speechSec;
       doubtful &&= item.doubtful;
       retried ||= item.retried;
+      newestAt = Math.max(newestAt, item.newestAt);
       taken++;
     }
     this.queue = this.queue.slice(taken);
-    return { channel, pcm: concatWithGap(parts), speechSec, doubtful, retried, avoid, enqueuedAt, slot };
+    return { channel, pcm: concatWithGap(parts), speechSec, doubtful, retried, avoid, enqueuedAt, newestAt, slot };
   }
 }
 
