@@ -7,122 +7,194 @@
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="control.css">
 </head>
-<body>
-  <header class="topbar">
-    <div class="brand">
-      <span class="logo" aria-hidden="true"><svg viewBox="0 0 24 24"><rect width="18" height="14" x="3" y="5" rx="3"/><path d="M7 15h4M15 15h2M7 11h2M13 11h4"/></svg></span>
-      <div class="brand-text"><b>교실 통역</b><small>실시간 자막 · 통역</small></div>
-    </div>
-    <span id="state" class="status-pill off"><i></i><span id="stateText">대기 중</span></span>
-    <span id="topLatency" class="top-sub"></span>
-    <div class="meters">
-      <div class="meter" title="교사 마이크 소리 크기"><svg viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></svg><span>교사</span><i><b id="meterTeacher"></b><s id="meterTeacherGate" class="hidden"></s></i></div>
-      <div class="meter hidden" id="meterStudentWrap" title="학생 마이크 소리 크기"><svg viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></svg><span>학생</span><i><b id="meterStudent"></b><s id="meterStudentGate" class="hidden"></s></i></div>
-    </div>
-    <button class="quota" id="quota" type="button" data-goto="speed" title="오늘 Gemini 무료 사용량 자세히 보기">
-      <span class="quota-text"><span>오늘 남은 무료 사용</span><b id="quotaText">—</b></span>
-      <i><b id="quotaBar"></b></i>
-    </button>
-    <button id="startStop" class="btn-start" type="button">
-      <svg class="ic-play" viewBox="0 0 24 24"><polygon points="7 4 20 12 7 20 7 4"/></svg>
-      <svg class="ic-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
-      <span id="startStopLabel">수업 시작</span>
-    </button>
-  </header>
+<body data-page="live">
+  <!-- 그림 모음: 아래에서 <use href="#i-…"> 로 쓴다 -->
+  <svg class="sprite" aria-hidden="true">
+    <symbol id="i-board" viewBox="0 0 24 24"><rect width="20" height="15" x="2" y="4" rx="2.5"/><path d="M6.5 9h7M6.5 13h11"/></symbol>
+    <symbol id="i-guide" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M9.2 9.2a2.9 2.9 0 0 1 5.6.9c0 1.9-2.8 2.4-2.8 4.1M12 17.4v.1"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M12 2.5a14.5 14.5 0 0 0 0 19 14.5 14.5 0 0 0 0-19M2.5 12h19"/></symbol>
+    <symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3"/></symbol>
+    <symbol id="i-overlay" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8M12 17v4M6 13h12"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></symbol>
+    <symbol id="i-book" viewBox="0 0 24 24"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></symbol>
+    <symbol id="i-speed" viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3"/></symbol>
+    <symbol id="i-data" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2.5"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5 5 19"/></symbol>
+    <symbol id="i-grip" viewBox="0 0 24 24"><path d="M9 6v.01M15 6v.01M9 12v.01M15 12v.01M9 18v.01M15 18v.01"/></symbol>
+    <symbol id="i-hide" viewBox="0 0 24 24"><path d="M9.9 4.2A9.1 9.1 0 0 1 12 4c7 0 10 8 10 8a17 17 0 0 1-2.2 3.4M6.6 6.6A16 16 0 0 0 2 12s3 8 10 8a9.6 9.6 0 0 0 5.4-1.6M2 2l20 20M9.9 9.9a3 3 0 0 0 4.2 4.2"/></symbol>
+    <symbol id="i-corner" viewBox="0 0 24 24"><path d="M21 11v10H11M21 21 11 11"/></symbol>
+  </svg>
 
-  <div class="shell">
+  <div id="shell" class="shell">
     <nav class="sidebar" aria-label="메뉴">
-      <div class="nav-group">수업</div>
-      <button class="nav active" data-page="live" type="button"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49M7.76 16.24a6 6 0 0 1 0-8.49M19.07 4.93a10 10 0 0 1 0 14.14M4.93 19.07a10 10 0 0 1 0-14.14"/></svg>수업 화면</button>
-      <button class="nav" data-page="overlay" type="button"><svg viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8M12 17v4M6 13h12"/></svg>자막 창</button>
-      <button class="nav" data-page="link" type="button"><svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>학생 PC 링크</button>
-      <div class="nav-group">수업 준비</div>
-      <button class="nav" data-page="langs" type="button"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20M2 12h20"/></svg>학생 언어</button>
-      <button class="nav" data-page="mic" type="button"><svg viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></svg>마이크</button>
-      <button class="nav" data-page="glossary" type="button"><svg viewBox="0 0 24 24"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>교과 용어집</button>
-      <div class="nav-group">설정</div>
-      <button class="nav" data-page="speed" type="button"><svg viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg>속도·무료 사용량</button>
-      <button class="nav" data-page="keys" type="button"><svg viewBox="0 0 24 24"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3"/></svg>API 키<span id="keyDot" class="dot hidden"></span></button>
-      <button class="nav" data-page="aihub" type="button"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>AI 허브 데이터</button>
+      <div class="brand">
+        <span class="logo" aria-hidden="true"><svg viewBox="0 0 32 32"><path class="l1" d="M8 9.5h11"/><path class="l2" d="M8 16.5h16"/><path class="l3" d="M8 23.5h9"/></svg></span>
+        <b>교실 통역</b>
+      </div>
+      <div class="nav-list">
+        <button class="nav active" data-page="live" type="button"><svg><use href="#i-board"/></svg>수업 화면</button>
+        <button class="nav" data-page="guide" type="button"><svg><use href="#i-guide"/></svg>사용 방법</button>
+        <div class="nav-group">수업 준비</div>
+        <button class="nav" data-page="langs" type="button"><svg><use href="#i-globe"/></svg>학생 언어</button>
+        <button class="nav" data-page="mic" type="button"><svg><use href="#i-mic"/></svg>마이크</button>
+        <button class="nav" data-page="overlay" type="button"><svg><use href="#i-overlay"/></svg>자막 창</button>
+        <button class="nav" data-page="glossary" type="button"><svg><use href="#i-book"/></svg>교과 용어집</button>
+        <button class="nav" data-page="link" type="button"><svg><use href="#i-link"/></svg>학생 PC 링크</button>
+        <div class="nav-group">설정</div>
+        <button class="nav" data-page="speed" type="button"><svg><use href="#i-speed"/></svg>속도·무료 사용량</button>
+        <button class="nav" data-page="keys" type="button"><svg><use href="#i-key"/></svg>API 키<span id="keyDot" class="dot hidden" title="Gemini 키가 필요해요"></span></button>
+        <button class="nav" data-page="aihub" type="button"><svg><use href="#i-data"/></svg>AI 허브 데이터</button>
+      </div>
       <div class="sidebar-foot">
-        <div><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>P</kbd> 듣기 시작/멈춤</div>
-        <div><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>H</kbd> 자막 숨기기</div>
-        <button id="reopenWizard" type="button" class="btn link sm">처음 설정 다시 하기</button>
-        <button type="button" class="btn link sm" data-open="https://github.com/7guwol7-max/translatorinclass/releases/latest/download/ClassroomInterpreter-Manual-ko.pdf">사용설명서 (PDF)</button>
-        <div id="appVersion" class="version"></div>
+        <div class="session">
+          <span id="state" class="status off"><i></i><span id="stateText">대기 중</span></span>
+          <button id="startStop" class="btn sm session-btn" type="button"><span id="startStopLabel">수업 시작</span></button>
+        </div>
+        <div id="meters" class="meters hidden">
+          <div class="meter" title="교사 마이크 소리 크기"><span>교사</span><i><b id="meterTeacher"></b><s id="meterTeacherGate" class="hidden"></s></i></div>
+          <div class="meter hidden" id="meterStudentWrap" title="학생 마이크 소리 크기"><span>학생</span><i><b id="meterStudent"></b><s id="meterStudentGate" class="hidden"></s></i></div>
+        </div>
+        <button class="quota" id="quota" type="button" data-goto="speed" title="오늘 Gemini 무료 사용량 자세히 보기">
+          <span class="quota-text"><span>오늘 남은 무료 사용</span><b id="quotaText">—</b></span>
+          <i><b id="quotaBar"></b></i>
+        </button>
       </div>
     </nav>
 
-    <main class="content">
+    <main id="content" class="content">
       <!-- 수업 화면 -->
-      <section class="page active" data-page="live">
-        <div class="hero card">
-          <button id="bigStart" class="big-start" type="button" aria-label="수업 시작">
-            <svg class="ic-mic" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></svg>
-            <svg class="ic-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
-          </button>
-          <div class="hero-text">
-            <h1 id="heroTitle">수업을 시작할 준비가 됐어요</h1>
-            <p id="heroSub">가운데 버튼을 누르면 선생님 말이 학생 언어 자막으로 떠요.</p>
-            <button id="skipVoiceLearn" type="button" class="btn sm hero-skip hidden">익히지 않고 바로 자막 띄우기</button>
+      <section class="page page-live active" data-page="live">
+        <div id="board" class="board ready">
+          <div class="board-head">
+            <h2>실시간 자막</h2>
+            <button id="clearLog" type="button" class="chalk-btn">지우기</button>
+          </div>
+          <div id="log" class="log" aria-live="polite"></div>
+          <div class="dock">
+            <button id="bigStart" class="big-start" type="button">
+              <svg class="ic-mic"><use href="#i-mic"/></svg>
+              <svg class="ic-stop"><use href="#i-stop"/></svg>
+              <span id="bigStartLabel">수업 시작</span>
+            </button>
+            <div class="dock-text">
+              <h1 id="heroTitle">수업을 시작할 준비가 됐어요</h1>
+              <p id="heroSub">수업 시작을 누르면 선생님 말이 학생 언어 자막으로 떠요.</p>
+              <button id="skipVoiceLearn" type="button" class="chalk-btn hidden">익히지 않고 바로 자막 띄우기</button>
+            </div>
             <div id="heroLevel" class="level-bars" aria-hidden="true"></div>
           </div>
-          <div class="hero-quick">
-            <button class="quick" type="button" data-goto="langs"><small>학생 언어</small><b id="quickLangs">—</b></button>
-            <button class="quick" type="button" data-goto="mic"><small>마이크</small><b id="quickMic">—</b></button>
-            <button class="quick" type="button" data-goto="overlay"><small>자막 창</small><b id="quickOverlay">—</b></button>
-          </div>
         </div>
-        <div id="readyList" class="card checklist hidden">
-          <h3>수업을 시작하려면</h3>
-          <div id="readyItems"></div>
-        </div>
-        <div class="live-grid">
-          <div class="card feed">
-            <div class="card-head">
-              <h2>실시간 자막</h2>
-              <button id="clearLog" type="button" class="btn ghost sm">지우기</button>
+        <aside class="rail">
+          <section>
+            <h3>자막 창</h3>
+            <button id="toggleOverlay" type="button" class="btn wide"><svg><use href="#i-eye"/></svg><span>자막 숨기기</span></button>
+            <div class="stepper">
+              <span>글자 크기</span>
+              <button id="fontDown" type="button" class="btn icon" aria-label="글자 작게">A−</button>
+              <b id="fontNow">30</b>
+              <button id="fontUp" type="button" class="btn icon" aria-label="글자 크게">A+</button>
             </div>
-            <div id="log" class="log" aria-live="polite"></div>
+          </section>
+          <section>
+            <h3>지금 설정</h3>
+            <div class="quick-list">
+              <button class="quick" type="button" data-goto="langs"><small>학생 언어</small><b id="quickLangs">—</b><svg><use href="#i-chevron"/></svg></button>
+              <button class="quick" type="button" data-goto="mic"><small>마이크</small><b id="quickMic">—</b><svg><use href="#i-chevron"/></svg></button>
+              <button class="quick" type="button" data-goto="overlay"><small>자막 위치</small><b id="quickOverlay">—</b><svg><use href="#i-chevron"/></svg></button>
+            </div>
+          </section>
+          <section class="grow">
+            <h3>알림</h3>
+            <div id="messages" class="messages"></div>
+          </section>
+        </aside>
+      </section>
+
+      <!-- 사용 방법: 내용은 guide.ts -->
+      <section class="page page-guide" data-page="guide">
+        <header class="page-head">
+          <h1>사용 방법</h1>
+          <p>처음 준비부터 수업, 문제 해결까지 순서대로 정리했어요.</p>
+          <div class="btn-row">
+            <button id="openTour" type="button" class="btn">처음 안내 다시 보기</button>
+            <button id="reopenWizard" type="button" class="btn">처음 설정 다시 하기</button>
+            <button type="button" class="btn" data-open="https://github.com/7guwol7-max/translatorinclass/releases/latest/download/ClassroomInterpreter-Manual-ko.pdf">그림 설명서 받기 (PDF)</button>
           </div>
-          <aside class="side">
-            <div class="card">
-              <h3>자막 창</h3>
-              <div class="btn-row">
-                <button id="toggleOverlay" type="button" class="btn"><svg viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg><span>자막 숨기기</span></button>
-                <button type="button" class="btn" data-goto="overlay"><svg viewBox="0 0 24 24"><path d="M5 9l-3 3 3 3M9 5l3-3 3 3M15 19l-3 3-3-3M19 9l3 3-3 3M2 12h20M12 2v20"/></svg>위치 바꾸기</button>
-              </div>
-              <div class="stepper">
-                <span>글자 크기</span>
-                <button id="fontDown" type="button" class="btn icon" aria-label="글자 작게">A−</button>
-                <b id="fontNow">30</b>
-                <button id="fontUp" type="button" class="btn icon" aria-label="글자 크게">A+</button>
-              </div>
-              <p class="hint">자막 위에 마우스를 올리면 나오는 막대로 옮기기·멈춤·글자 크기를 바로 바꿀 수 있어요.</p>
+        </header>
+        <div class="guide">
+          <nav id="guideToc" class="guide-toc" aria-label="사용 방법 차례"></nav>
+          <div id="guideBody" class="guide-body"></div>
+        </div>
+        <p id="appVersion" class="version"></p>
+      </section>
+
+      <!-- 학생 언어 -->
+      <section class="page" data-page="langs">
+        <header class="page-head"><h1>학생 언어</h1><p>선생님 말은 고른 언어로 번역되고, 학생 말은 이 중에서 자동으로 알아들어요.</p></header>
+        <div class="card">
+          <h3>우리 반 학생들의 언어</h3>
+          <div id="studentLangs" class="chips"></div>
+          <p id="langLimit" class="hint" role="status"></p>
+          <p class="hint">무료 사용량은 언어 수와 상관없지만, 언어가 많을수록 자막이 조금 느려져요. 꼭 필요한 언어만 고르세요.</p>
+        </div>
+        <div class="card">
+          <h3>자막 창에 보일 언어 <em>최대 3개</em></h3>
+          <div id="overlayLangs" class="chips"></div>
+        </div>
+      </section>
+
+      <!-- 마이크 -->
+      <section class="page" data-page="mic">
+        <header class="page-head"><h1>마이크</h1><p>마이크가 하나면 교사와 학생이 같이 쓰고, 언어로 누가 말했는지 구분해요.</p></header>
+        <div class="card rows">
+          <div class="row"><label for="teacherMic"><b>교사 마이크</b></label><select id="teacherMic"></select></div>
+          <div class="row" id="micModeRow">
+            <span><b>이 마이크로 말하는 사람</b></span>
+            <div class="seg">
+              <label><input type="radio" name="micMode" value="auto"><span>교사·학생 같이 쓰기 (자동 구분)</span></label>
+              <label><input type="radio" name="micMode" value="teacher"><span>교사 전용 (한국어만)</span></label>
             </div>
-            <button class="card usage" type="button" data-goto="speed" title="모델별 사용량 자세히 보기">
-              <span class="ring" id="usageRing"><b id="usagePct">—</b></span>
-              <span class="usage-text">
-                <small>오늘 남은 무료 사용</small>
-                <b id="usageMinutes">—</b>
-                <span id="usageDetail" class="hint"></span>
-              </span>
-            </button>
-            <div class="card grow">
-              <h3>알림</h3>
-              <div id="messages" class="messages"></div>
+          </div>
+          <div class="row" id="micSensRow">
+            <span><b>말소리로 받을 크기</b></span>
+            <div class="seg">
+              <label><input type="radio" name="micSensitivity" value="low"><span>가까운 목소리만</span></label>
+              <label><input type="radio" name="micSensitivity" value="normal"><span>보통 (추천)</span></label>
+              <label><input type="radio" name="micSensitivity" value="high"><span>작은 목소리도</span></label>
             </div>
-          </aside>
+          </div>
+          <ul class="hint-list">
+            <li>선생님이 말하지 않는데 자막이 나오면 <b>가까운 목소리만</b>을 고르세요.</li>
+            <li>선생님 말을 자주 놓치면 마이크를 입 가까이 두세요.</li>
+            <li><b>작은 목소리도</b>는 학생들이 조용할 때만 쓰세요. 떠드는 말도 자막으로 나와요.</li>
+          </ul>
+        </div>
+        <div class="card" id="micTestCard">
+          <h3>마이크 시험</h3>
+          <p class="card-lead">평소 수업하듯 한두 문장 말하면 목소리 크기를 기억해, 첫 수업부터 멀리서 떠드는 소리를 더 잘 걸러요.</p>
+          <div class="mic-test">
+            <button id="micTest" type="button" class="btn primary">마이크 시험하기</button>
+            <div id="micTestLevel" class="level-bars small" aria-hidden="true"></div>
+          </div>
+          <p id="micTestNote" class="hint" role="status"></p>
+        </div>
+        <div class="card rows">
+          <div class="row"><label for="studentMic"><b>학생 마이크 <em>선택</em></b><small>학생용 마이크가 따로 있을 때만 고르세요.</small></label><select id="studentMic"></select></div>
+          <div class="row"><span><small>마이크를 새로 꽂았는데 목록에 없나요?</small></span><button id="refreshMics" type="button" class="btn">마이크 목록 새로고침</button></div>
         </div>
       </section>
 
       <!-- 자막 창 -->
-      <section class="page" data-page="overlay">
-        <header class="page-head"><h1>자막 창</h1><p>자막이 뜰 화면과 위치를 고르세요. 누르는 즉시 옮겨집니다.</p></header>
+      <section class="page page-wide" data-page="overlay">
+        <header class="page-head"><h1>자막 창</h1><p>자막이 뜰 화면과 위치를 고르세요. 누르는 즉시 옮겨져요.</p></header>
         <div class="grid-2">
           <div class="card">
             <h3>어느 화면에?</h3>
-            <div id="displayList" class="seg wrap"></div>
+            <div id="displayList" class="display-list"></div>
             <h3 class="mt">어디에?</h3>
             <div class="monitor">
               <div id="anchorGrid" class="anchor-grid">
@@ -139,209 +211,159 @@
             </div>
             <p id="anchorNote" class="hint center">아래 가운데</p>
           </div>
-          <div class="card">
-            <h3>크기</h3>
-            <label class="slider"><span>너비 <b id="widthValue">90%</b></span><input id="widthPct" type="range" min="30" max="100" step="5"></label>
-            <label class="slider"><span>높이 <b id="heightValue">280px</b></span><input id="heightPx" type="range" min="120" max="700" step="20"></label>
-            <label class="slider"><span>글자 크기 <b id="fontSizeValue">30px</b></span><input id="fontSize" type="range" min="16" max="72" step="2"></label>
-            <label class="switch-row"><span>한국어 원문도 보이기</span><input id="showKorean" type="checkbox" class="switch"></label>
-            <h3 class="mt">마우스로 옮기기</h3>
-            <ol class="howto">
-              <li>자막 위에 마우스를 올리면 오른쪽 위에 <b>도구 막대</b>가 나타납니다.</li>
-              <li>보라색 <b>이동</b> 버튼을 누른 채 끌면 옮겨지고, 오른쪽 아래 모서리를 끌면 크기가 바뀝니다.</li>
-              <li><b>멈춤</b>을 누르면 쉬는 시간처럼 자막이 필요 없을 때 듣기를 잠시 멈춥니다.</li>
-            </ol>
-            <div class="btn-row">
-              <button id="moveOverlay" type="button" class="btn">자막 전체를 끌어서 옮기기 (Ctrl+Alt+M)</button>
-              <button id="resetOverlay" type="button" class="btn ghost">처음 위치로</button>
+          <div class="stack">
+            <div class="card">
+              <h3>크기</h3>
+              <label class="slider"><span>너비 <b id="widthValue">90%</b></span><input id="widthPct" type="range" min="30" max="100" step="5"></label>
+              <label class="slider"><span>높이 <b id="heightValue">280px</b></span><input id="heightPx" type="range" min="120" max="700" step="20"></label>
+              <label class="slider"><span>글자 크기 <b id="fontSizeValue">30px</b></span><input id="fontSize" type="range" min="16" max="72" step="2"></label>
+              <label class="switch-row"><span><b>한국어 원문도 보이기</b></span><input id="showKorean" type="checkbox" class="switch"></label>
             </div>
-            <div class="report-row">
-              <button id="overlayReport" type="button" class="btn ghost sm">문제 보고용 정보 복사</button>
-              <span id="overlayReportNote" class="hint">자막 창이 안 움직이면 눌러 주세요. 자막 창이 화면마다 잠깐 옮겨졌다 돌아오고, 그 결과가 복사됩니다. 복사된 내용을 개발자에게 보내 주세요.</span>
+            <div class="card">
+              <h3>마우스로 옮기기</h3>
+              <p class="card-lead">자막 위에 마우스를 올리면 도구 막대가 나와요. <b>이동</b>을 누른 채 끌면 옮겨지고, 오른쪽 아래 모서리를 끌면 크기가 바뀌어요.</p>
+              <div class="btn-row">
+                <button id="moveOverlay" type="button" class="btn">자막 전체를 끌어서 옮기기</button>
+                <button id="resetOverlay" type="button" class="btn">처음 위치로</button>
+              </div>
             </div>
           </div>
         </div>
-      </section>
-
-      <!-- 학생 PC 링크 -->
-      <section class="page" data-page="link">
-        <header class="page-head"><h1>학생 PC 링크</h1><p>같은 학교 네트워크의 학생 PC 가 링크를 열면 자기 언어 자막을 봅니다.</p></header>
-        <div class="card">
-          <label class="switch-row big"><span>학생 PC 링크 열기</span><input id="linkEnabled" type="checkbox" class="switch"></label>
-          <div id="linkBox" class="linkbox"></div>
-          <div class="field narrow"><label for="linkPort">포트</label><input id="linkPort" type="number" min="1024" max="65535"></div>
-          <p class="hint">처음 켤 때 Windows 방화벽 창이 뜨면 '허용'을 눌러 주세요. 링크를 켤 때마다 주소가 새로 바뀝니다.</p>
-          <p class="notice warn">Gemini API 약관은 만 18세 미만이 이용하는 서비스에 쓰는 것을 금지합니다. 학생이 미성년자라면 이 기능은 켜지 않는 것을 권장합니다.</p>
-        </div>
-      </section>
-
-      <!-- 학생 언어 -->
-      <section class="page" data-page="langs">
-        <header class="page-head"><h1>학생 언어</h1><p>학급 학생들이 쓰는 언어를 고르세요. 선생님 말은 이 언어들로 번역되고, 학생 말은 이 중에서 자동으로 알아듣습니다.</p></header>
-        <div class="card">
-          <div id="studentLangs" class="chips"></div>
-          <p class="hint">언어가 많을수록 응답이 조금 느려지고 무료 사용량은 같습니다. 꼭 필요한 언어만 고르면 가장 빨라요.</p>
-        </div>
-        <div class="card">
-          <h3>자막 창에 보일 언어 <em>최대 3개</em></h3>
-          <div id="overlayLangs" class="chips"></div>
-        </div>
-      </section>
-
-      <!-- 마이크 -->
-      <section class="page" data-page="mic">
-        <header class="page-head"><h1>마이크</h1><p>마이크가 하나면 교사·학생이 같이 쓰고, 언어로 누가 말했는지 구분합니다.</p></header>
-        <div class="card">
-          <div class="field"><label for="teacherMic">교사 마이크</label><select id="teacherMic"></select></div>
-          <div class="seg">
-            <label><input type="radio" name="micMode" value="auto"><span>교사·학생 같이 쓰기 (자동 구분)</span></label>
-            <label><input type="radio" name="micMode" value="teacher"><span>교사 전용 (한국어만)</span></label>
+        <div class="card report">
+          <div>
+            <b>자막 창이 안 움직이나요?</b>
+            <p id="overlayReportNote" class="hint" role="status">자막 창을 화면마다 잠깐 옮겨 본 뒤 그 결과를 복사해요. 복사된 내용을 개발자에게 보내 주세요.</p>
           </div>
-          <div class="field">
-            <label>말소리로 받을 크기</label>
-            <div class="seg">
-              <label><input type="radio" name="micSensitivity" value="low"><span>가까운 목소리만</span></label>
-              <label><input type="radio" name="micSensitivity" value="normal"><span>보통 (추천)</span></label>
-              <label><input type="radio" name="micSensitivity" value="high"><span>작은 목소리도</span></label>
-            </div>
-            <p class="hint">선생님이 말하지 않는데 자막이 나오면 <b>가까운 목소리만</b>, 선생님 말을 자주 놓치면 마이크를 가까이 두세요. <b>작은 목소리도</b>는 학생들이 조용할 때만 (떠드는 말도 자막으로 나옴). 기침·책상 소리·멀리서 떠드는 소리는 어느 설정에서나 거릅니다.</p>
-          </div>
-          <div class="mic-test">
-            <button id="micTest" type="button" class="btn">마이크 시험하기</button>
-            <div id="micTestLevel" class="level-bars small" aria-hidden="true"></div>
-            <span id="micTestNote" class="hint"></span>
-          </div>
-          <p class="hint">마이크 시험에서 평소처럼 한두 문장 말하면 그 목소리 크기를 기억해, 첫 수업부터 먼 잡담을 더 잘 거릅니다. 수업하면서도 조금씩 배워요.</p>
-        </div>
-        <div class="card">
-          <div class="field"><label for="studentMic">학생 마이크 <em>선택</em></label><select id="studentMic"></select></div>
-          <button id="refreshMics" type="button" class="btn ghost sm">마이크 목록 새로고침</button>
+          <button id="overlayReport" type="button" class="btn">문제 보고용 정보 복사</button>
         </div>
       </section>
 
       <!-- 용어집 -->
       <section class="page" data-page="glossary">
-        <header class="page-head"><h1>교과 용어집</h1><p>한 줄에 하나씩 <code>한국어 = 번역어</code>. 번역할 때 이 용어를 그대로 씁니다.</p></header>
+        <header class="page-head"><h1>교과 용어집</h1><p>번역할 때 여기 적은 말을 그대로 써요. 적으면 바로 저장돼요.</p></header>
         <div class="card">
-          <textarea id="glossary" rows="14" spellcheck="false" placeholder="광합성 = photosynthesis = quang hợp&#10;엽록체 = chloroplast = lục lạp"></textarea>
+          <h3>한 줄에 하나씩, 한국어 = 번역어</h3>
+          <textarea id="glossary" rows="14" spellcheck="false" aria-label="교과 용어집" placeholder="광합성 = photosynthesis = quang hợp&#10;엽록체 = chloroplast = lục lạp"></textarea>
+        </div>
+      </section>
+
+      <!-- 학생 PC 링크 -->
+      <section class="page" data-page="link">
+        <header class="page-head"><h1>학생 PC 링크</h1><p>같은 학교 네트워크의 학생 PC가 링크를 열면 자기 언어 자막을 봐요.</p></header>
+        <p class="notice warn">Gemini API 약관은 만 18세 미만이 이용하는 서비스에 쓰는 것을 금지해요. 학생이 미성년자라면 이 기능은 켜지 않는 것을 권장해요.</p>
+        <div class="card rows">
+          <label class="row"><span><b>학생 PC 링크 열기</b><small>켤 때마다 주소가 새로 바뀌어요. 처음 켤 때 Windows 방화벽 창이 뜨면 허용을 눌러 주세요.</small></span><input id="linkEnabled" type="checkbox" class="switch"></label>
+          <div id="linkBox" class="linkbox"></div>
+          <div class="row"><label for="linkPort"><b>포트</b><small>링크가 안 열릴 때만 바꿔 보세요.</small></label><input id="linkPort" type="number" min="1024" max="65535" class="short"></div>
         </div>
       </section>
 
       <!-- 속도·무료 사용량 -->
       <section class="page" data-page="speed">
-        <header class="page-head"><h1>속도·무료 사용량</h1><p>Gemini 무료 등급을 빠르고 오래 쓰도록 모델 여러 개를 묶어 자동으로 고릅니다.</p></header>
-        <div class="card">
-          <div class="card-head"><h3>Live 모드 <em class="tag test">시험</em></h3><span id="liveBadge" class="badge">꺼짐</span></div>
-          <label class="switch-row"><span><b>말하는 동안 바로 번역하기 (Gemini Live)</b><small>말을 끊어 보내지 않고 흘려 보내서, 말하는 중에도 번역이 나와요. 학생 언어마다 연결을 하나씩 엽니다. 연결이 안 되거나 어떤 말에 답이 없으면 그 말은 지금 방식으로 자동으로 처리해요.</small></span><input id="liveMode" type="checkbox" class="switch"></label>
-          <div class="field"><label for="liveModel">Live 번역 모델</label><select id="liveModel"></select></div>
-          <div class="btn-row live-test"><button id="liveTest" type="button" class="btn">Live 연결 테스트</button><p id="liveResult" class="result" role="status"></p></div>
-          <p class="hint">아직 시험 중인 기능이에요. 켠 뒤 수업 화면의 '자막이 말 끝나고 약 N초' 를 지금 방식과 비교해 보세요. Live 모드에서는 용어집·Claude 번역이 쓰이지 않습니다.</p>
-        </div>
-        <div class="card">
-          <h3>자막 속도</h3>
-          <div class="option-cards">
-            <label class="option"><input type="radio" name="latency" value="fast"><span><b>빠르게 <em class="tag free">추천</em></b><small>짧게 끊어 바로 보냄. 무료 사용량을 가장 많이 씀</small></span></label>
-            <label class="option"><input type="radio" name="latency" value="balanced"><span><b>보통</b><small>짧은 말을 모아 보냄. 자막이 0.5~1초쯤 늦음</small></span></label>
-            <label class="option"><input type="radio" name="latency" value="saving"><span><b>절약</b><small>길게 묶어 보냄. 사용량이 약 4분의 1, 자막이 몇 초 늦음</small></span></label>
-          </div>
-          <p class="hint">오늘 남은 무료 사용량이 20% 아래로 내려가면 한 단계 느린 설정으로 자동으로 바뀝니다 (빠르게 → 보통 → 절약).</p>
-        </div>
-        <div class="card">
-          <h3>번역</h3>
-          <div class="option-cards two">
-            <label class="option"><input type="radio" name="modelPref" value="fast"><span><b>빠르고 넉넉하게</b><small>Flash-Lite 모델을 먼저 씀. 가장 빠르고 무료 한도가 넉넉함</small></span></label>
-            <label class="option"><input type="radio" name="modelPref" value="quality"><span><b>더 자연스러운 번역</b><small>Flash 모델을 먼저 씀. 조금 느리고 무료 한도가 더 적음</small></span></label>
-          </div>
-          <label class="switch-row"><span><b>느리면 다른 모델로 한 번 더 보내기 <em>추천</em></b><small>무료 서버가 가끔 10초 넘게 늦어요. 2~5초 안에 답이 없으면 다른 모델에 같이 물어 먼저 온 답을 씁니다 (사용량 최대 25% 더 씀)</small></span><input id="hedge" type="checkbox" class="switch"></label>
-        </div>
-        <div class="card">
+        <header class="page-head"><h1>속도·무료 사용량</h1><p>Gemini 모델 여러 개를 묶어, 그때그때 가장 빠른 것을 자동으로 골라요.</p></header>
+        <div class="card" id="usageCard">
           <div class="card-head"><h3>오늘 무료 사용량</h3><span id="usageReset" class="badge"></span></div>
           <p id="usageSummary" class="usage-summary">—</p>
           <table class="models">
-            <thead><tr><th>모델</th><th>상태</th><th>오늘 사용</th><th>최근 응답</th></tr></thead>
+            <thead><tr><th>모델</th><th>상태</th><th class="num">오늘 사용</th><th class="num">최근 응답</th></tr></thead>
             <tbody id="modelRows"></tbody>
           </table>
-          <p class="hint">무료 한도는 모델마다 따로 있어서, 한 모델이 막혀도 다른 모델로 이어 갑니다. 한도 값은 Google 이 알려 주면 자동으로 맞춰지고, 그 전에는 아래 기본값으로 짐작합니다.</p>
+          <p class="hint">무료 한도는 모델마다 따로 있어서, 한 모델이 막혀도 다른 모델로 이어 가요. 한도는 Google이 알려 주면 맞춰지고, 그 전에는 고급 설정의 기본값으로 짐작해요.</p>
+        </div>
+        <div class="card" id="latencyCard">
+          <h3>자막 속도</h3>
+          <div class="option-cards">
+            <label class="option"><input type="radio" name="latency" value="fast"><span><b>빠르게 <em class="tag">추천</em></b><small>짧게 끊어 바로 보내요. 무료 사용량을 가장 많이 써요.</small></span></label>
+            <label class="option"><input type="radio" name="latency" value="balanced"><span><b>보통</b><small>짧은 말을 모아 보내요. 자막이 0.5~1초쯤 늦어요.</small></span></label>
+            <label class="option"><input type="radio" name="latency" value="saving"><span><b>절약</b><small>길게 묶어 보내요. 사용량이 약 4분의 1, 자막은 몇 초 늦어요.</small></span></label>
+          </div>
+          <p class="hint">오늘 남은 무료 사용량이 20% 아래로 내려가면 한 단계 느린 설정으로 자동으로 바뀌어요.</p>
+        </div>
+        <div class="card" id="translateCard">
+          <h3>번역</h3>
+          <div class="option-cards two">
+            <label class="option"><input type="radio" name="modelPref" value="fast"><span><b>빠르고 넉넉하게</b><small>Flash-Lite 모델을 먼저 써요. 가장 빠르고 무료 한도가 넉넉해요.</small></span></label>
+            <label class="option"><input type="radio" name="modelPref" value="quality"><span><b>더 자연스러운 번역</b><small>Flash 모델을 먼저 써요. 조금 느리고 무료 한도가 더 적어요.</small></span></label>
+          </div>
+          <label class="switch-row"><span><b>느리면 다른 모델로 한 번 더 보내기 <em class="tag">추천</em></b><small>2~5초 안에 답이 없으면 다른 모델에도 물어 먼저 온 답을 써요. 사용량을 최대 25% 더 써요.</small></span><input id="hedge" type="checkbox" class="switch"></label>
+        </div>
+        <div class="card" id="liveCard">
+          <div class="card-head"><h3>Live 모드 <em class="tag quiet">시험 중</em></h3><span id="liveBadge" class="badge">꺼짐</span></div>
+          <label class="switch-row"><span><b>말하는 동안 바로 번역하기 (Gemini Live)</b><small>말을 끊지 않고 흘려 보내 말하는 중에도 번역이 나와요. 연결이 안 되거나 답이 없는 말은 지금 방식으로 자동으로 처리해요. 용어집과 Claude 번역은 쓰이지 않아요.</small></span><input id="liveMode" type="checkbox" class="switch"></label>
+          <div class="row"><label for="liveModel"><b>Live 번역 모델</b></label><select id="liveModel"></select></div>
+          <div class="btn-row live-test"><button id="liveTest" type="button" class="btn">Live 연결 테스트</button><p id="liveResult" class="result" role="status"></p></div>
         </div>
         <div class="card">
           <h3>번역 엔진</h3>
           <div class="option-cards two">
-            <label class="option"><input type="radio" name="translator" value="gemini"><span><b>Gemini <em class="tag free">무료</em></b><small>받아쓰기와 번역을 한 번에. 가장 빠름</small></span></label>
-            <label class="option"><input type="radio" name="translator" value="claude"><span><b>Claude <em class="tag paid">유료</em></b><small>받아쓰기는 Gemini, 번역은 Claude (교사 키 필요)</small></span></label>
+            <label class="option"><input type="radio" name="translator" value="gemini"><span><b>Gemini <em class="tag">무료</em></b><small>받아쓰기와 번역을 한 번에 해요. 가장 빨라요.</small></span></label>
+            <label class="option"><input type="radio" name="translator" value="claude"><span><b>Claude <em class="tag paid">유료</em></b><small>받아쓰기는 Gemini, 번역은 Claude가 해요. 선생님 키가 필요해요.</small></span></label>
           </div>
-          <div class="field"><label for="claudeModel">Claude 모델</label><select id="claudeModel"></select></div>
+          <div class="row"><label for="claudeModel"><b>Claude 모델</b></label><select id="claudeModel"></select></div>
         </div>
         <details class="card advanced">
           <summary>고급 설정</summary>
-          <div class="grid-2 inner">
-            <div>
-              <label class="switch-row"><span><b>모델 직접 고르기</b><small>끄면(추천) 이 키로 쓸 수 있는 모델을 자동으로 묶어 씁니다</small></span><input id="manualModel" type="checkbox" class="switch"></label>
-              <div class="field"><label for="geminiModel">기본 모델</label><input id="geminiModel" list="geminiModels" spellcheck="false"><datalist id="geminiModels"></datalist></div>
-              <div class="field"><label for="geminiFallback">대체 모델 <em>선택</em></label><input id="geminiFallback" list="geminiModels" spellcheck="false" placeholder="기본 모델 한도를 다 쓰면 이어서 쓸 모델"></div>
-            </div>
-            <div>
-              <div class="field"><label for="dailyLimit">모델별 하루 요청 수 기본값 (RPD)</label><input id="dailyLimit" type="number" min="1" step="1"></div>
-              <div class="field"><label for="rpm">모델별 분당 요청 수 기본값 (RPM)</label><input id="rpm" type="number" min="1" step="1"></div>
-              <button type="button" class="btn ghost sm" data-open="https://aistudio.google.com/">AI Studio 에서 내 한도 보기 ↗</button>
-            </div>
-          </div>
+          <label class="switch-row"><span><b>모델 직접 고르기</b><small>끄면(추천) 이 키로 쓸 수 있는 모델을 자동으로 묶어 써요.</small></span><input id="manualModel" type="checkbox" class="switch"></label>
+          <div class="row"><label for="geminiModel"><b>기본 모델</b></label><input id="geminiModel" list="geminiModels" spellcheck="false"><datalist id="geminiModels"></datalist></div>
+          <div class="row"><label for="geminiFallback"><b>대체 모델 <em>선택</em></b><small>기본 모델 한도를 다 쓰면 이어서 쓸 모델</small></label><input id="geminiFallback" list="geminiModels" spellcheck="false"></div>
+          <div class="row"><label for="dailyLimit"><b>모델별 하루 요청 수 기본값</b></label><input id="dailyLimit" type="number" min="1" step="1" class="short"></div>
+          <div class="row"><label for="rpm"><b>모델별 분당 요청 수 기본값</b></label><input id="rpm" type="number" min="1" step="1" class="short"></div>
+          <button type="button" class="btn" data-open="https://aistudio.google.com/">AI Studio에서 내 한도 보기</button>
         </details>
       </section>
 
       <!-- API 키 -->
       <section class="page" data-page="keys">
-        <header class="page-head"><h1>API 키</h1><p>키는 이 PC 의 Windows 암호화 저장소에만 저장됩니다.</p></header>
-        <div class="grid-2">
-          <div class="card">
-            <div class="card-head"><h3>Gemini <em class="tag free">필수 · 무료</em></h3><span id="geminiMasked" class="badge">없음</span></div>
-            <div class="field"><input id="geminiKey" type="password" autocomplete="off" spellcheck="false" placeholder="복사한 키 붙여넣기 (AIza… 또는 AQ.…)"></div>
-            <div class="btn-row">
-              <button id="geminiSave" type="button" class="btn primary">저장</button>
-              <button id="geminiTest" type="button" class="btn">연결 테스트</button>
-              <button id="geminiClear" type="button" class="btn ghost danger">삭제</button>
-            </div>
-            <button type="button" class="btn link" data-open="https://aistudio.google.com/apikey">Google AI Studio 에서 무료 키 받기 ↗</button>
-            <p class="notice">무료 등급에서는 보낸 음성·글이 Google 제품 개선에 쓰일 수 있습니다. 학생·보호자 동의를 받고 사용하세요.</p>
-          </div>
-          <div class="card">
-            <div class="card-head"><h3>Claude <em class="tag paid">선택 · 유료</em></h3><span id="claudeMasked" class="badge">없음</span></div>
-            <div class="field"><input id="claudeKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-ant-… 붙여넣기"></div>
-            <div class="btn-row">
-              <button id="claudeSave" type="button" class="btn primary">저장</button>
-              <button id="claudeTest" type="button" class="btn">연결 테스트</button>
-              <button id="claudeClear" type="button" class="btn ghost danger">삭제</button>
-            </div>
-            <button type="button" class="btn link" data-open="https://platform.claude.com/">Claude 플랫폼에서 키 받기 ↗</button>
-          </div>
-          <div class="card">
-            <div class="card-head"><h3>AI 허브 <em class="tag free">선택 · 무료</em></h3><span id="aihubMasked" class="badge">없음</span></div>
-            <div class="field"><input id="aihubKey" type="password" autocomplete="off" spellcheck="false" placeholder="AI 허브 API 키 붙여넣기"></div>
-            <div class="btn-row">
-              <button id="aihubSave" type="button" class="btn primary">저장</button>
-              <button id="aihubTest" type="button" class="btn">연결 테스트</button>
-              <button id="aihubClear" type="button" class="btn ghost danger">삭제</button>
-            </div>
-            <button type="button" class="btn link" data-open="https://aihub.or.kr/devsport/apishell/list.do?currMenu=403&amp;topMenu=100">AI 허브에서 API 키 받기 ↗</button>
-            <p class="hint">학급 언어의 번역 데이터를 찾는 데 씁니다. (AI 허브 데이터는 대부분 재배포가 금지돼 이 PC 안에서만 씁니다)</p>
-          </div>
-        </div>
+        <header class="page-head"><h1>API 키</h1><p>키는 이 PC의 Windows 암호화 저장소에만 저장돼요.</p></header>
         <p id="keyResult" class="result" role="status"></p>
+        <div class="card key-card">
+          <div class="card-head"><h3>Gemini <em class="tag">필수, 무료</em></h3><span id="geminiMasked" class="badge">없음</span></div>
+          <div class="key-row">
+            <input id="geminiKey" type="password" autocomplete="off" spellcheck="false" aria-label="Gemini 키" placeholder="복사한 키 붙여넣기 (AIza… 또는 AQ.…)">
+            <button id="geminiSave" type="button" class="btn primary">저장</button>
+            <button id="geminiTest" type="button" class="btn">연결 테스트</button>
+            <button id="geminiClear" type="button" class="btn danger">삭제</button>
+          </div>
+          <button type="button" class="btn link" data-open="https://aistudio.google.com/apikey">Google AI Studio에서 무료 키 받기</button>
+          <p class="hint">무료 등급에서는 보낸 음성과 글이 Google 제품 개선에 쓰일 수 있어요. 학생·보호자 동의를 받고 사용하세요.</p>
+        </div>
+        <div class="card key-card">
+          <div class="card-head"><h3>Claude <em class="tag paid">선택, 유료</em></h3><span id="claudeMasked" class="badge">없음</span></div>
+          <div class="key-row">
+            <input id="claudeKey" type="password" autocomplete="off" spellcheck="false" aria-label="Claude 키" placeholder="sk-ant-… 붙여넣기">
+            <button id="claudeSave" type="button" class="btn primary">저장</button>
+            <button id="claudeTest" type="button" class="btn">연결 테스트</button>
+            <button id="claudeClear" type="button" class="btn danger">삭제</button>
+          </div>
+          <button type="button" class="btn link" data-open="https://platform.claude.com/">Claude 플랫폼에서 키 받기</button>
+        </div>
+        <div class="card key-card">
+          <div class="card-head"><h3>AI 허브 <em class="tag">선택, 무료</em></h3><span id="aihubMasked" class="badge">없음</span></div>
+          <div class="key-row">
+            <input id="aihubKey" type="password" autocomplete="off" spellcheck="false" aria-label="AI 허브 키" placeholder="AI 허브 API 키 붙여넣기">
+            <button id="aihubSave" type="button" class="btn primary">저장</button>
+            <button id="aihubTest" type="button" class="btn">연결 테스트</button>
+            <button id="aihubClear" type="button" class="btn danger">삭제</button>
+          </div>
+          <button type="button" class="btn link" data-open="https://aihub.or.kr/devsport/apishell/list.do?currMenu=403&amp;topMenu=100">AI 허브에서 API 키 받기</button>
+          <p class="hint">학급 언어의 번역 데이터를 찾는 데만 써요. 자막 기능에는 필요 없어요.</p>
+        </div>
       </section>
 
       <!-- AI 허브 -->
-      <section class="page" data-page="aihub">
-        <header class="page-head"><h1>AI 허브 데이터</h1><p>선생님의 AI 허브 키로 학급 언어의 번역·통번역 데이터를 찾아봅니다. 데이터는 AI 허브에서 이용 신청 후 쓸 수 있어요.</p></header>
+      <section class="page page-wide" data-page="aihub">
+        <header class="page-head"><h1>AI 허브 데이터</h1><p>학급 언어의 번역·통번역 데이터를 찾아봐요. 데이터는 AI 허브에서 이용 신청 후 쓸 수 있어요.</p></header>
         <div id="aihubNoKey" class="card setup hidden">
-          <div><h2>AI 허브 키가 필요해요</h2><p>AI 허브에서 무료로 받은 API 키를 API 키 화면에 저장해 주세요.</p></div>
+          <div><b>AI 허브 키가 필요해요</b><p class="hint">AI 허브에서 무료로 받은 API 키를 API 키 화면에 저장해 주세요.</p></div>
           <button class="btn primary" type="button" data-goto="keys">키 넣으러 가기</button>
         </div>
         <div class="card">
           <div class="search-row">
-            <input id="aihubQuery" type="search" placeholder="예: 러시아어, 다국어 통번역, 베트남어" spellcheck="false">
+            <input id="aihubQuery" type="search" aria-label="찾을 말" placeholder="예: 러시아어, 다국어 통번역, 베트남어" spellcheck="false">
             <button id="aihubSearch" type="button" class="btn primary">검색</button>
           </div>
           <div id="aihubChips" class="chips small"></div>
-          <p id="aihubStatus" class="hint"></p>
+          <p id="aihubStatus" class="hint" role="status"></p>
         </div>
         <div class="aihub-grid">
           <div id="aihubResults" class="aihub-results"></div>
@@ -353,67 +375,93 @@
 
   <div id="toasts" class="toasts" aria-live="polite"></div>
 
-  <!-- 처음 설정 -->
-  <div id="wizard" class="wizard hidden" role="dialog" aria-modal="true" aria-labelledby="wizTitle">
-    <div class="wiz-card">
-      <ol id="wizSteps" class="wiz-steps">
-        <li>시작</li><li>Gemini 키</li><li>학생 언어</li><li>마이크</li><li>완료</li>
-      </ol>
-      <div class="wiz-body">
-        <section class="wiz-step" data-step="0">
-          <h1 id="wizTitle">교실 통역을 시작해 볼까요?</h1>
-          <p class="lead">선생님이 한국어로 말하면 학생 언어 자막이 <b>다른 창 위에 떠서</b> 보이고, 학생이 모국어로 말하면 한국어로 보여 줍니다. 설정은 3분이면 끝나요.</p>
-          <ul class="wiz-points">
-            <li><b>무료</b> — 선생님의 Google Gemini 무료 키를 씁니다 (카드 등록 없음).</li>
-            <li><b>저장하지 않음</b> — 음성과 자막을 파일로 남기지 않습니다.</li>
-            <li><b>주의</b> — 무료 등급에서는 보낸 음성·글을 Google 이 제품 개선에 쓸 수 있습니다.</li>
-          </ul>
-          <label class="consent"><input id="wizConsent" type="checkbox"><span>학생·보호자에게 위 내용을 안내하고 동의를 받았습니다 (또는 받을 예정입니다).</span></label>
-        </section>
-        <section class="wiz-step" data-step="1">
-          <h1>Gemini 무료 키 넣기</h1>
-          <ol class="howto">
-            <li><button type="button" class="btn link inline" data-open="https://aistudio.google.com/apikey">Google AI Studio</button> 에 Google 계정으로 로그인합니다.</li>
-            <li><b>API 키 만들기</b>를 누르고 키를 복사합니다.</li>
-            <li>아래 칸에 붙여넣고 <b>저장하고 확인</b>을 누릅니다.</li>
-          </ol>
-          <div class="search-row">
-            <input id="wizKey" type="password" autocomplete="off" spellcheck="false" placeholder="복사한 키 붙여넣기 (AIza… 또는 AQ.…)">
-            <button id="wizKeySave" type="button" class="btn primary">저장하고 확인</button>
-          </div>
-          <p id="wizKeyResult" class="result" role="status"></p>
-        </section>
-        <section class="wiz-step" data-step="2">
-          <h1>학생들이 쓰는 언어</h1>
-          <p class="lead">고른 언어로 선생님 말이 번역됩니다. 나중에 왼쪽 메뉴 <b>학생 언어</b>에서 바꿀 수 있어요.</p>
-          <div id="wizLangs" class="chips"></div>
-        </section>
-        <section class="wiz-step" data-step="3">
-          <h1>마이크 확인</h1>
-          <div class="field"><label for="wizMic">교사 마이크</label><select id="wizMic"></select></div>
-          <div class="seg">
-            <label><input type="radio" name="wizMicMode" value="auto"><span>교사·학생 같이 쓰기 (자동 구분)</span></label>
-            <label><input type="radio" name="wizMicMode" value="teacher"><span>교사 전용 (한국어만)</span></label>
-          </div>
-          <p class="lead">평소 수업할 때처럼 한두 문장 말해 보세요. 막대가 초록색으로 선 위로 올라오면 잘 들리는 거예요. 이때 들린 목소리 크기를 기억해 멀리서 떠드는 소리를 거릅니다.</p>
-          <div id="wizLevel" class="level-bars" aria-hidden="true"></div>
-          <p id="wizMicNote" class="hint"></p>
-        </section>
-        <section class="wiz-step" data-step="4">
-          <h1>준비됐어요!</h1>
-          <ul class="wiz-points">
-            <li>자막 창은 화면 <b>아래 가운데</b>에 떠요. 자막 위에 마우스를 올리면 나오는 <b>이동</b> 버튼으로 옮깁니다.</li>
-            <li>쉬는 시간에는 자막 창의 <b>멈춤</b> 또는 <kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>P</kbd> 로 잠시 멈춰요.</li>
-            <li>무료 사용량은 위쪽 <b>오늘 남은 무료 사용</b>에서 볼 수 있고, 매일 오후 4~5시에 다시 채워져요.</li>
-          </ul>
-        </section>
+  <!-- 처음 실행 안내: 내용은 guide.ts -->
+  <div id="tour" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="tourTitle">
+    <div class="sheet tour-sheet">
+      <aside class="sheet-side">
+        <p class="sheet-name">사용 방법</p>
+        <ol id="tourSteps" class="side-steps"></ol>
+      </aside>
+      <div class="sheet-main">
+        <div id="tourBody" class="sheet-body"></div>
+        <footer class="sheet-foot">
+          <button id="tourSkip" type="button" class="btn ghost">건너뛰기</button>
+          <span class="spacer"></span>
+          <button id="tourBack" type="button" class="btn">이전</button>
+          <button id="tourNext" type="button" class="btn primary">다음</button>
+        </footer>
       </div>
-      <footer class="wiz-foot">
-        <button id="wizSkip" type="button" class="btn ghost">나중에 할게요</button>
-        <span class="spacer"></span>
-        <button id="wizBack" type="button" class="btn">이전</button>
-        <button id="wizNext" type="button" class="btn primary">다음</button>
-      </footer>
+    </div>
+  </div>
+
+  <!-- 처음 설정 -->
+  <div id="wizard" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="wizTitle">
+    <div class="sheet">
+      <aside class="sheet-side">
+        <p id="wizTitle" class="sheet-name">처음 설정</p>
+        <ol id="wizSteps" class="side-steps">
+          <li>시작</li><li>Gemini 키</li><li>학생 언어</li><li>마이크</li><li>완료</li>
+        </ol>
+      </aside>
+      <div class="sheet-main">
+        <div class="sheet-body">
+          <section class="wiz-step" data-step="0">
+            <h1>시작하기 전에 확인해 주세요</h1>
+            <p class="lead">무료 키 넣기, 언어 고르기, 마이크 확인까지 3분이면 끝나요.</p>
+            <dl class="facts">
+              <dt>비용</dt><dd>선생님의 Google Gemini 무료 키를 써요. 카드 등록은 필요 없어요.</dd>
+              <dt>저장</dt><dd>음성과 자막을 파일로 남기지 않아요.</dd>
+              <dt>주의</dt><dd>무료 등급에서는 보낸 음성과 글을 Google이 제품 개선에 쓸 수 있어요.</dd>
+            </dl>
+            <label class="consent"><input id="wizConsent" type="checkbox"><span>학생·보호자에게 위 내용을 안내하고 동의를 받았습니다 (또는 받을 예정입니다).</span></label>
+          </section>
+          <section class="wiz-step" data-step="1">
+            <h1>Gemini 무료 키 넣기</h1>
+            <ol class="steps">
+              <li><button type="button" class="btn link inline" data-open="https://aistudio.google.com/apikey">Google AI Studio</button>에 Google 계정으로 로그인해요.</li>
+              <li><b>API 키 만들기</b>를 누르고 키를 복사해요.</li>
+              <li>아래 칸에 붙여넣고 <b>저장하고 확인</b>을 눌러요.</li>
+            </ol>
+            <div class="search-row">
+              <input id="wizKey" type="password" autocomplete="off" spellcheck="false" aria-label="Gemini 키" placeholder="복사한 키 붙여넣기 (AIza… 또는 AQ.…)">
+              <button id="wizKeySave" type="button" class="btn primary">저장하고 확인</button>
+            </div>
+            <p id="wizKeyResult" class="result" role="status"></p>
+          </section>
+          <section class="wiz-step" data-step="2">
+            <h1>학생들이 쓰는 언어</h1>
+            <p class="lead">고른 언어로 선생님 말이 번역돼요. 나중에 <b>학생 언어</b> 메뉴에서 바꿀 수 있어요.</p>
+            <div id="wizLangs" class="chips"></div>
+            <p id="wizLangLimit" class="hint" role="status"></p>
+          </section>
+          <section class="wiz-step" data-step="3">
+            <h1>마이크 확인</h1>
+            <div class="row"><label for="wizMic"><b>교사 마이크</b></label><select id="wizMic"></select></div>
+            <div class="seg" id="wizMicModeSeg">
+              <label><input type="radio" name="wizMicMode" value="auto"><span>교사·학생 같이 쓰기 (자동 구분)</span></label>
+              <label><input type="radio" name="wizMicMode" value="teacher"><span>교사 전용 (한국어만)</span></label>
+            </div>
+            <p class="lead">평소 수업하듯 한두 문장 말해 보세요. 초록 막대가 점선 위로 올라오면 잘 들리는 거예요. 이 목소리 크기를 기억해 멀리서 떠드는 소리를 걸러요.</p>
+            <div id="wizLevel" class="level-bars" aria-hidden="true"></div>
+            <p id="wizMicNote" class="hint" role="status"></p>
+          </section>
+          <section class="wiz-step" data-step="4">
+            <h1>준비됐어요</h1>
+            <dl class="facts">
+              <dt>시작</dt><dd>수업 화면의 <b>수업 시작</b>을 누르고 평소처럼 말하세요.</dd>
+              <dt>자막</dt><dd>화면 아래 가운데에 떠요. 자막 위에 마우스를 올리면 옮길 수 있어요.</dd>
+              <dt>쉬는 시간</dt><dd>자막 창의 <b>멈춤</b>이나 <kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>P</kbd>로 잠시 멈춰요.</dd>
+              <dt>도움말</dt><dd>왼쪽 메뉴 <b>사용 방법</b>에서 언제든 다시 볼 수 있어요.</dd>
+            </dl>
+          </section>
+        </div>
+        <footer class="sheet-foot">
+          <button id="wizSkip" type="button" class="btn ghost">나중에 할게요</button>
+          <span class="spacer"></span>
+          <button id="wizBack" type="button" class="btn">이전</button>
+          <button id="wizNext" type="button" class="btn primary">다음</button>
+        </footer>
+      </div>
     </div>
   </div>
   <script src="control.js"></script>

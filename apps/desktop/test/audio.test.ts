@@ -335,7 +335,81 @@ describe('Segmenter', () => {
 
   it('갑자기 크게 소리친 한 번에 목소리 기준이 확 올라가지 않는다', () => {
     const shout = run([quiet(1), speech(3, -2), quiet(1)], { voiceDb: -25 });
-    expect(shout.voice).toBeCloseTo(-19, 1); // 한 번에 6dB 까지만
+    expect(shout.voice).toBeGreaterThan(-25);
+    expect(shout.voice).toBeLessThan(-20);
+    // 처음 익히는 동안은 빨리 따라가되 한 번에 6dB 까지만
+    const first = run([quiet(1), speech(3, -30), quiet(1), speech(3, -6), quiet(1)]);
+    expect(first.voice).toBeCloseTo(run([quiet(1), speech(3, -30), quiet(1)]).voice! + 6, 0);
+  });
+
+  /** 녹음한 말소리를 크기(dB)만 바꿔 되풀이한다 */
+  const talkAt = (gains: number[], opts: { voiceDb?: number | null; hold?: boolean } = {}) => {
+    const talk = readWav(path.join(root, 'test/fixtures/speech-ko.wav'));
+    const seg = new Segmenter({ params: FAST_PARAMS, detector: loadVad(), voiceDb: opts.voiceDb, holdUntilVoice: opts.hold, onSegment: () => sent[sent.length - 1]++ });
+    const sent: number[] = [];
+    seg.push(new Float32Array(SR));
+    for (const gain of gains) {
+      sent.push(0);
+      seg.push(talk.map((v) => Math.max(-1, Math.min(1, v * 10 ** (gain / 20)))));
+      seg.push(new Float32Array(Math.round(1.5 * SR)));
+    }
+    return { sent, voice: seg.voiceLevel() };
+  };
+  const repeat = (n: number, v: number) => Array.from({ length: n }, () => v);
+
+  it('서너 문장을 크게 말한 뒤 평소 목소리로 돌아와도 자막이 끊기지 않는다', () => {
+    const { sent } = talkAt([...repeat(5, -14), ...repeat(4, 0), ...repeat(10, -14)], { hold: true });
+    expect(sent.slice(1).every((n) => n > 0)).toBe(true);
+  });
+
+  it('배운 크기가 실제 목소리보다 한참 높게 남아 있어도(마이크를 바꿈 등) 몇 문장 안에 다시 맞춘다', () => {
+    const real = talkAt(repeat(2, -14), { hold: true }).voice!;
+    const { sent, voice } = talkAt(repeat(10, -14), { voiceDb: real + 18 });
+    expect(sent.slice(0, 3).every((n) => n === 0)).toBe(true); // 바로 믿지는 않는다 (학생 말일 수 있음)
+    expect(sent.slice(5).every((n) => n > 0)).toBe(true);
+    expect(Math.abs(voice! - real)).toBeLessThan(3);
+  });
+
+  it('이번 수업에서 선생님 목소리를 여러 번 들었으면, 그 뒤 작게 이어진 말은 훨씬 오래 들려야 그 크기로 다시 맞춘다', () => {
+    const real = talkAt(repeat(2, 0), { hold: true }).voice!;
+    // 12문장은 평소 크기, 그 뒤 14dB 작은 말 (학생이 말하거나 선생님이 멀리 간 것)
+    const { sent } = talkAt([...repeat(12, 0), ...repeat(16, -14)], { voiceDb: real });
+    const quiet = sent.slice(12);
+    expect(sent.slice(0, 12).every((n) => n > 0)).toBe(true);
+    // 처음(4번)보다 훨씬 많이 들릴 때까지 그대로 거른다. 바로 뒤(6초 안) 한 문장은 이어진 말로 볼 수 있다
+    expect(quiet.slice(1, 7).every((n) => n === 0)).toBe(true);
+    // 그래도 계속되면(마이크를 멀리 옮김) 끝내 맞춘다
+    expect(quiet.slice(-3).every((n) => n > 0)).toBe(true);
+  });
+
+  it('다시 맞춘 크기는 8번 확인될 때까지 저장하지 않고 Live 로도 보내지 않는다', () => {
+    const talk = readWav(path.join(root, 'test/fixtures/speech-ko.wav')).map((v) => v * 10 ** (-14 / 20));
+    const real = talkAt(repeat(2, -14), { hold: true }).voice!;
+    const saved: number[] = [];
+    let streamed = 0;
+    const seg = new Segmenter({
+      params: FAST_PARAMS,
+      detector: loadVad(),
+      voiceDb: real + 18,
+      onSegment: () => undefined,
+      onVoiceLevel: (db) => saved.push(db),
+      stream: { audio: () => streamed++, end: () => undefined },
+    });
+    const say = (n: number) => {
+      for (let i = 0; i < n; i++) {
+        seg.push(talk);
+        seg.push(new Float32Array(Math.round(1.5 * SR)));
+      }
+    };
+    seg.push(new Float32Array(SR));
+    say(6); // 다시 맞췄지만 아직 확인하는 중
+    expect(Math.abs(seg.voiceLevel()! - real)).toBeLessThan(3);
+    expect(saved).toEqual([]);
+    expect(streamed).toBe(0);
+    say(12);
+    expect(saved.length).toBeGreaterThan(0);
+    expect(Math.abs(saved[saved.length - 1] - real)).toBeLessThan(3);
+    expect(streamed).toBeGreaterThan(0);
   });
 
   it('선형예측 잔차 첨도: 성대 떨림처럼 뾰족한 소리는 크고, 고른 잡음은 3 가까이', () => {
@@ -542,6 +616,15 @@ describe('Segmenter', () => {
     // 말하는 중에 자른 구간은 기다린 시간이 없고, 같은 말 덩이다
     expect(segments.slice(0, -1).every((s) => s.info.endedAgoMs === 0)).toBe(true);
     expect(new Set(segments.map((s) => s.info.utterance)).size).toBe(1);
+  });
+
+  it('길어서 자른 뒤 남은 짧은 문장 끝도 보낸다 (뜻을 가르는 말이 맨 끝에 온다)', () => {
+    const breath: Piece = { sec: 0.13, db: -45, p: 0.2, wobble: 1 };
+    const end: Piece = { sec: 0.26, db: -20, p: 0.95, wobble: 10 };
+    const { segments } = run([quiet(1), speech(5), breath, end, quiet(2)], { params: FAST_PARAMS, voiceDb: -12 });
+    expect(segments).toHaveLength(2);
+    // 따로 들린 그만큼 짧은 소리는 여전히 버린다
+    expect(run([quiet(1), end, quiet(2)], { params: FAST_PARAMS, voiceDb: -12 }).segments).toHaveLength(0);
   });
 
   it('빠르게: 최대 길이에 가까우면 짧은 숨 쉼(약 0.1초)에서 자른다', () => {

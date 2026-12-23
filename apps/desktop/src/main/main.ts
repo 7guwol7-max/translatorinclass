@@ -5,6 +5,7 @@ import {
   app,
   globalShortcut,
   ipcMain,
+  nativeTheme,
   net,
   protocol,
   screen,
@@ -44,6 +45,9 @@ const MAX_SEGMENT_SAMPLES = 16000 * 60;
 /** Live 모드로 한 번에 받는 소리 조각의 최대 길이 (보통 0.1초) */
 const MAX_STREAM_SAMPLES = 16000 * 2;
 
+/** 수업을 끝낸 뒤 남은 말을 마저 처리하는 시간 */
+const STOP_GRACE_MS = 6_000;
+let clearTimer: NodeJS.Timeout | null = null;
 const EXTERNAL_ALLOWLIST = [
   'https://aistudio.google.com/',
   'https://ai.google.dev/',
@@ -159,7 +163,7 @@ function createControl(): void {
     minWidth: 920,
     minHeight: 620,
     title: '교실 통역',
-    backgroundColor: '#f6f7f9',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#0f1614' : '#f1f4f2',
     autoHideMenuBar: true,
     webPreferences: webPreferences(),
   });
@@ -309,15 +313,19 @@ function visibleBounds(b: Settings['overlayBounds']): Electron.Rectangle | null 
   return onScreen ? b : null;
 }
 
-/** 지금 자막 창 위치를 설정에 저장 (직접 옮긴 경우 위치 버튼 선택은 풀린다) */
-async function saveOverlayBounds(anchor: OverlayAnchor | null): Promise<void> {
+/**
+ * 지금 자막 창 위치를 설정에 저장 (직접 옮긴 경우 위치 버튼 선택은 풀린다).
+ * displayId: 선생님이 고른 화면. null 이면 고르지 않은 것 (프로젝터를 꽂으면 그쪽으로 따라간다).
+ * 끌어서 옮겼으면(생략) 놓은 화면을 기억하되, 자동 자리와 같은 화면이면 고르지 않은 것으로 둔다.
+ */
+async function saveOverlayBounds(anchor: OverlayAnchor | null, displayId?: number | null): Promise<void> {
   if (!overlay) return;
   const bounds = overlay.getBounds();
   const display = screen.getDisplayMatching(bounds);
   const next = await settings.update({
     overlayBounds: bounds,
     overlayAnchor: anchor,
-    overlayDisplayId: display.id,
+    overlayDisplayId: displayId !== undefined ? displayId : display.id === displayFor(null).id ? null : display.id,
     overlayWidthPct: Math.round((bounds.width / display.workArea.width) * 100),
     overlayHeight: bounds.height,
   });
@@ -326,7 +334,8 @@ async function saveOverlayBounds(anchor: OverlayAnchor | null): Promise<void> {
 
 async function placeOverlay(placement: OverlayPlacement): Promise<void> {
   if (!overlay) return;
-  const display = placement.displayId !== null ? displayFor(placement.displayId) : screen.getDisplayMatching(overlay.getBounds());
+  // 화면을 고르지 않았으면 자동 자리(프로젝터가 있으면 프로젝터). 직접 옮겨 둔 창의 크기만 바꿀 때는 지금 있는 화면
+  const display = placement.displayId !== null || placement.anchor ? displayFor(placement.displayId) : screen.getDisplayMatching(overlay.getBounds());
   const area = display.workArea;
   let bounds: Electron.Rectangle;
   if (placement.anchor) {
@@ -342,7 +351,7 @@ async function placeOverlay(placement: OverlayPlacement): Promise<void> {
   }
   if (!overlay.isVisible()) setOverlayVisible(true);
   setOverlayBounds(bounds, `버튼(화면 ${placement.displayId ?? '지금'}, ${placement.anchor ?? '크기'})`);
-  await saveOverlayBounds(placement.anchor);
+  await saveOverlayBounds(placement.anchor, placement.displayId);
 }
 
 // 자막 창 위 도구 막대로 끌어서 옮기기·크기 바꾸기 (마우스 위치를 따라간다)
@@ -414,8 +423,8 @@ function displayList(): DisplayInfo[] {
   return screen.getAllDisplays().map((d, i) => ({
     id: d.id,
     primary: d.id === primary.id,
-    // 실제 해상도와 Windows 배율 (예: 1920×1080 · 150%) — 배율이 다른 화면이 섞여 있는지 알 수 있게
-    label: `화면 ${i + 1}${d.id === primary.id ? ' (주 모니터)' : ''} · ${Math.round(d.size.width * d.scaleFactor)}×${Math.round(d.size.height * d.scaleFactor)}${d.scaleFactor !== 1 ? ` · ${Math.round(d.scaleFactor * 100)}%` : ''}`,
+    // 실제 해상도와 Windows 배율 (예: 1920×1080, 배율 150%) — 배율이 다른 화면이 섞여 있는지 알 수 있게
+    label: `화면 ${i + 1}${d.id === primary.id ? ' (주 모니터)' : ''}, ${Math.round(d.size.width * d.scaleFactor)}×${Math.round(d.size.height * d.scaleFactor)}${d.scaleFactor !== 1 ? `, 배율 ${Math.round(d.scaleFactor * 100)}%` : ''}`,
   }));
 }
 
@@ -451,6 +460,12 @@ function createOverlay(): void {
   };
   overlay.once('ready-to-show', reveal);
   overlay.webContents.once('did-finish-load', reveal); // 투명 창에서 ready-to-show 가 늦거나 안 오는 경우 대비
+  overlay.on('close', (event) => {
+    // 옮기기 모드에서는 자막 창이 키보드를 받으므로 Alt+F4 로 닫힐 수 있다: 닫지 않고 옮기기만 끝낸다
+    if (!moveMode || quitting) return;
+    event.preventDefault();
+    setMoveMode(false);
+  });
   overlay.on('closed', () => {
     overlay = null;
   });
@@ -468,6 +483,9 @@ function keepOverlayOnTop(): void {
 // ── 도구 막대 위에서만 클릭 받기 ───────────────────────────────
 // 커서가 도구 막대·모서리 위에 있는지 30ms 마다 커서 자리로 판단해 클릭 통과를 켜고 끈다.
 // (화면 안의 마우스 이벤트로 판단하면 클릭 통과를 바꿀 때마다 '나감' 이벤트가 와서 상태가 계속 뒤집힌다)
+
+/** 앱을 끝내는 중 */
+let quitting = false;
 
 let toolRects: Electron.Rectangle[] = [];
 let overlayHover = false;
@@ -497,7 +515,7 @@ function watchOverlayPointer(): void {
 
 function setMoveMode(on: boolean): void {
   if (!overlay) return;
-  if (on && !overlay.isVisible()) overlay.showInactive();
+  if (on && !overlay.isVisible()) setOverlayVisible(true);
   moveMode = on;
   overlay.setIgnoreMouseEvents(!on);
   overlayInteractive = on;
@@ -595,6 +613,7 @@ async function testKey(provider: KeyProvider): Promise<TestResult> {
       const recommended = pickRecommendedGeminiModel(models);
       sendAll('settings', await settings.update({ geminiModels: models, liveModels, liveModel: pickLiveModel(liveModels, settings.get().liveModel) }));
       refreshPool();
+      pool.restore(models); // 전에 '없는 모델'로 표시한 것도 목록에 다시 있으면 쓴다
       publishLive();
       const liveNote = liveTranslateModels(liveModels).length > 0 ? ' Live 번역 모델도 쓸 수 있어요.' : '';
       if (settings.get().geminiModelMode === 'auto') {
@@ -651,7 +670,8 @@ async function testLive(): Promise<TestResult> {
     });
     const ms = Date.now() - startedAt;
     conn.close();
-    const sessions = s.studentLanguages.length + (s.teacherMicMode === 'auto' ? 1 : 0);
+    // 학생 말을 받는 마이크마다 한국어용 연결이 하나씩 더 든다
+    const sessions = s.studentLanguages.length + (s.teacherMicMode === 'auto' ? 1 : 0) + (s.studentMicId && s.studentMicId !== s.teacherMicId ? 1 : 0);
     return { ok: true, message: `Live 연결 성공 (${s.liveModel}, ${(ms / 1000).toFixed(1)}초). 수업 중에는 연결을 ${sessions}개 엽니다.` };
   } catch (error) {
     return { ok: false, message: `Live 연결 실패: ${error instanceof Error ? error.message : String(error)}` };
@@ -673,7 +693,7 @@ function registerIpc(): void {
     if (before.overlayBounds !== null && next.overlayBounds === null && overlay) overlay.setBounds(defaultOverlayBounds());
     if (listening && before.liveMode !== next.liveMode) {
       if (next.liveMode) live.start([teacherChannel()]);
-      else live.stop();
+      else live.stop(true);
     }
     control?.webContents.send('quota', pipeline.quotaStatus());
     publishLive();
@@ -685,7 +705,14 @@ function registerIpc(): void {
     if (!isProvider(provider) || typeof key !== 'string') throw new Error('잘못된 요청입니다');
     const problem = looksLikeKey(provider, key);
     if (problem) throw new Error(problem);
+    const changed = (await keys.get(provider)) !== key.trim();
     await keys.set(provider, key);
+    if (provider === 'gemini' && changed) {
+      // 사용량·한도·쓸 수 있는 모델은 키(프로젝트)마다 다르다
+      quota.reset();
+      pool.restore(pool.info().map((m) => m.id));
+      control?.webContents.send('quota', pipeline.quotaStatus());
+    }
     return keys.status();
   });
   handle('keys:clear', async (provider: unknown) => {
@@ -705,6 +732,8 @@ function registerIpc(): void {
     if (s.translator === 'claude' && !(await keys.get('claude'))) {
       return { ok: false, message: '번역 엔진이 Claude 로 되어 있지만 Claude API 키가 없습니다.' };
     }
+    if (clearTimer) clearTimeout(clearTimer); // 잠깐 멈췄다 다시 시작: 멈추기 직전에 한 말도 이어서 처리한다
+    clearTimer = null;
     setListening(true);
     pipeline.resetContext();
     // 모델 목록을 아직 안 받았으면 받아 둔다 (연결 테스트를 건너뛴 경우). 무료 요청 수에는 잡히지 않는다.
@@ -726,6 +755,12 @@ function registerIpc(): void {
   handle('session:stop', () => {
     setListening(false);
     live.stop();
+    // 마지막 말은 자막으로 나오게 잠깐 두었다가, 한도·연결 때문에 기다리던 말은 버린다 (수업이 끝난 뒤 뒤늦게 자막이 뜨지 않게)
+    if (clearTimer) clearTimeout(clearTimer);
+    clearTimer = setTimeout(() => {
+      clearTimer = null;
+      pipeline.clear();
+    }, STOP_GRACE_MS);
   });
   handle('session:state', () => listening);
   // 자막 창의 멈춤/다시 시작 버튼: 마이크는 컨트롤 패널이 열고 닫으므로 그쪽에 맡긴다 (Ctrl+Alt+P 와 같음)
@@ -983,6 +1018,9 @@ app.whenReady().then(async () => {
 });
 
 app.on('window-all-closed', () => app.quit());
+app.on('before-quit', () => {
+  quitting = true;
+});
 app.on('will-quit', () => {
   globalShortcut.unregisterAll();
   void studentLink?.stop();

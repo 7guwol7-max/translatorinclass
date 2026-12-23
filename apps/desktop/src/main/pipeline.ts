@@ -7,7 +7,9 @@
 // - 잡음에서 모델이 지어낸 글(군말·영상 끝인사·소리 길이에 비해 너무 긴 글)은 자막으로 내지 않고, 이미 보여준 것은 지운다.
 
 import type { Caption, Channel, QuotaPressure, QuotaStatus, Settings, StatusMessage } from '../shared/types';
-import { buildSegmentPrompt, contextLine, scriptMismatch, speakerFor, translationTargets, type SegmentResult } from '../shared/prompts';
+import { buildSegmentPrompt, contextLine, mostlyHangul, scriptMismatch, speakerFor, translationTargets, type SegmentResult } from '../shared/prompts';
+import { keepsPrevious } from '../shared/continuation';
+import { guessLanguage } from '../shared/live';
 import { holdPartial, isGlitch, noiseReason, stripSoundTags } from '../shared/filters';
 import type { GarbleCheck } from '../shared/garble';
 import { concatWithGap, durationSec, encodeWav } from '../shared/wav';
@@ -20,6 +22,9 @@ import type { TranslateInput } from './providers/claude';
 const MAX_BATCH_SEC = 30;
 /** 대기열이 이보다 길어지면 오래된 것부터 버린다 (인터넷이 끊긴 경우 등) */
 const MAX_QUEUE_SEC = 180;
+/** 인터넷이 끊기면 이만큼 뒤에 다시 보내 본다. 말한 지 OFFLINE_KEEP_MS 가 지나면 늦은 자막이라 버린다 */
+const OFFLINE_RETRY_MS = 1_500;
+const OFFLINE_KEEP_MS = 60_000;
 const CONTEXT_SENTENCES = 3;
 /** 동시에 보낼 요청 수 (한 요청이 끝나길 기다리지 않아 지연이 줄어든다) */
 const MAX_IN_FLIGHT = 2;
@@ -32,6 +37,8 @@ const MAX_JOINED_PARTS = 4;
 const NOT_COUNTED = new Set(['rate_limit', 'daily_quota', 'auth', 'model_not_found', 'network']);
 /** 다른 모델로 바로 넘겨 다시 보낼 오류 */
 const FAILOVER = new Set(['network', 'server']);
+/** 그 모델을 한동안 못 쓰는 오류 */
+const MODEL_BLOCKED = new Set(['rate_limit', 'daily_quota', 'model_not_found']);
 /** 남은 시간 계산에 쓰는, 말을 계속할 때 분당 요청 수 (잰 값이 없을 때) */
 const DEFAULT_RPM_BY_MODE = { fast: 12, balanced: 7, saving: 3 } as const;
 /** 최근 자막 지연 평균에 쓰는 개수 */
@@ -47,6 +54,10 @@ const ANSWER_BASE_MS = 3_000;
 const ANSWER_PER_SEC_MS = 100;
 /** 한 구간에 보낼 최대 요청 수 (처음 + 한 번 더 + 오류 시 넘기기) */
 const MAX_ATTEMPTS = 3;
+/** 연결 오류는 모델 탓이 아니므로 바로 한 번만 더 보내 보고, 그래도 안 되면 OFFLINE_RETRY_MS 뒤에 보낸다 */
+const MAX_NETWORK_ATTEMPTS = 2;
+/** 없는 낱말이 섞인 답을 버리고 다시 받을 때, 다른 모델이 이 안에 답을 시작하지 않으면 버린 답이라도 쓴다 */
+const SPARE_WAIT_MS = 4_000;
 /** '한 번 더 보내기'는 최근 3분 동안 보낸 요청의 이 비율까지만 (무료 한도를 너무 빨리 쓰지 않게) */
 const HEDGE_BUDGET = 0.25;
 const HEDGE_WINDOW_MS = 180_000;
@@ -110,6 +121,8 @@ interface OpenSentence {
   parts: number;
   endedAt: number;
   latencyMs: number;
+  /** 이 문장에 마지막으로 붙은 구간의 순서 번호 */
+  lastSeq: number;
 }
 
 interface QueueItem {
@@ -131,11 +144,19 @@ export class Pipeline {
   private queue: QueueItem[] = [];
   private inFlight = 0;
   private timer: unknown = null;
+  private timerAt = 0;
+  /** 인터넷이 끊겨 이때까지 보내지 않는다 */
+  private offlineUntil = 0;
+  /** 이어받을 수 있는 교사 구간 가운데 요청을 시작한 가장 뒤 순서 (늦게 온 답이 지난 문장을 다시 열지 않게) */
+  private newestJoinSeq = -1;
+  /** 마지막으로 clear() 한 때 */
+  private clearedAt = -Infinity;
   private context: { id: string; line: string; transcript: string }[] = [];
   /** 중간에서 끊긴 마지막 교사 문장 (다음 구간이 이어받음) */
   private open: OpenSentence | null = null;
   private exhaustedNotified = false;
   private waitNotifiedAt = 0;
+  private offlineNotifiedAt = -Infinity;
   private fatalReported = false;
   private seq = 0;
   /** 최근 10분 동안 보낸 (첫) 요청 시각 — 남은 시간 계산용 */
@@ -163,7 +184,9 @@ export class Pipeline {
     let total = this.queue.reduce((n, q) => n + durationSec(q.pcm), 0);
     let dropped = 0;
     while (total > MAX_QUEUE_SEC && this.queue.length > 1) {
-      total -= durationSec(this.queue.shift()!.pcm);
+      const old = this.queue.shift()!;
+      total -= durationSec(old.pcm);
+      this.discard([old]);
       dropped++;
     }
     if (dropped > 0) this.status('warn', `처리가 밀려 오래된 발화 ${dropped}개를 건너뛰었습니다`);
@@ -182,12 +205,36 @@ export class Pipeline {
     this.deps.warmUp(model);
   }
 
-  /** 수업을 끝낼 때: 남은 대기열을 비운다 */
+  /** 수업을 끝낸 뒤: 기다리던 구간을 버린다 (보낸 요청은 마저 받는다) */
   clear(): void {
-    this.queue = [];
+    this.clearedAt = this.now();
+    this.dropQueue();
     if (this.timer !== null) this.clearTimer(this.timer);
     this.timer = null;
     this.publishQuota();
+  }
+
+  /** 버리는 구간: Live 가 먼저 띄운 '받는 중' 자막이 화면에 남지 않게 지운다 */
+  private discard(items: QueueItem[]): void {
+    for (const { slot } of items) {
+      if (!slot) continue;
+      this.deps.onCaption({
+        id: slot.id, seq: slot.seq, ts: slot.ts, speaker: 'teacher', lang: 'ko', transcript: '', translations: {}, latencyMs: 0, final: true, removed: true,
+      });
+    }
+  }
+
+  private dropQueue(): void {
+    const items = this.queue;
+    this.queue = [];
+    this.discard(items);
+  }
+
+  /** 다시 보낼 구간을 말한 순서에 맞춰 대기열에 넣는다 */
+  private requeue(item: QueueItem): void {
+    if (item.enqueuedAt <= this.clearedAt) return this.discard([item]); // 끝낸 수업에서 한 말
+    const at = this.queue.findIndex((q) => q.enqueuedAt > item.enqueuedAt);
+    this.queue.splice(at < 0 ? this.queue.length : at, 0, item);
   }
 
   resetContext(): void {
@@ -259,7 +306,12 @@ export class Pipeline {
   }
 
   private schedule(delayMs: number): void {
-    if (this.timer !== null) return;
+    const at = this.now() + Math.max(0, delayMs);
+    if (this.timer !== null) {
+      if (this.timerAt <= at) return;
+      this.clearTimer(this.timer); // 더 일찍 보낼 수 있게 됐다
+    }
+    this.timerAt = at;
     this.timer = this.setTimer(() => {
       this.timer = null;
       void this.pump();
@@ -270,6 +322,10 @@ export class Pipeline {
   async pump(): Promise<void> {
     const { pool } = this.deps;
     while (this.inFlight < MAX_IN_FLIGHT && this.queue.length > 0) {
+      if (this.offlineUntil > this.now()) {
+        this.schedule(this.offlineUntil - this.now());
+        return;
+      }
       if (pool.allExhausted()) {
         if (!this.exhaustedNotified) {
           this.exhaustedNotified = true;
@@ -277,7 +333,7 @@ export class Pipeline {
             ? '이 키로 쓸 수 있는 Gemini 모델이 없습니다. API 키 화면에서 연결 테스트를 눌러 주세요.'
             : '오늘 무료 요청 한도를 모든 모델에서 다 썼습니다. 한도는 매일 한국 시간 오후 4~5시에 초기화됩니다.');
         }
-        this.queue = [];
+        this.dropQueue();
         this.publishQuota();
         return;
       }
@@ -335,8 +391,15 @@ export class Pipeline {
     // 확실하지 않은 구간(교사 목소리보다 작게 들림)은 끊긴 교사 문장을 이어받지 않는다: 학생 말이면 교사 문장 끝에 붙어 번역까지 바뀐다
     // (실제 점검: '…천문지질학팀 및' 뒤에 학생들의 '모둠별로'가 붙어 번역이 '모둠별로 하세요'로 바뀜). 다음 교사 구간이 이어받게 그대로 둔다
     const canJoin = batch.channel !== 'student' && !batch.doubtful;
-    const open = canJoin && this.open && this.now() - this.open.endedAt < CONTINUE_WITHIN_MS ? this.open : null;
-    if (canJoin) this.open = null;
+    if (canJoin) this.newestJoinSeq = Math.max(this.newestJoinSeq, seq);
+    // 다음 교사 구간을 이미 보냈으면 이 구간은 지난 말이다 (답이 늦었거나 다시 보낸 것): 이어받지도, 이어받을 문장으로 남기지도 않는다
+    const newest = () => seq >= this.newestJoinSeq;
+    const open = canJoin && newest() && this.open && this.open.lastSeq < seq && this.now() - this.open.endedAt < CONTINUE_WITHIN_MS ? this.open : null;
+    if (canJoin && newest()) this.open = null;
+    /** 이어받지 않았으면 기다리던 앞 문장을 되돌려 다음 구간이 이어받게 한다 */
+    const reopen = () => {
+      if (open && newest()) this.open = open;
+    };
     const pendingOpen = () => this.open !== null && this.now() - this.open.endedAt < CONTINUE_WITHIN_MS;
 
     const prompt = buildSegmentPrompt({
@@ -351,15 +414,17 @@ export class Pipeline {
     const ownId = batch.slot?.id ?? `${startedAt.toString(36)}-${seq.toString(36)}`;
     const ownTs = batch.slot?.ts ?? startedAt;
     /** 이어받은 경우 앞 자막 자리에 문장 전체를 다시 쓴다 */
-    const target = (r: SegmentResult) => (open && speakerFor(batch.channel, r.lang) === 'teacher' ? open : null);
+    let separate = false;
+    const target = (r: SegmentResult) => (open && !separate && speakerFor(batch.channel, r.lang) === 'teacher' ? open : null);
     const keep = (r: SegmentResult) => {
-      const targets = translationTargets(speakerFor(batch.channel, r.lang), r.lang || 'ko', s.studentLanguages);
+      const speaker = speakerFor(batch.channel, r.lang);
+      const targets = translationTargets(speaker, r.lang || (speaker === 'teacher' ? 'ko' : ''), s.studentLanguages);
       const out: Record<string, string> = {};
       for (const t of targets) if (r.translations[t]) out[t] = r.translations[t];
       return out;
     };
     /** 화면에 보여준 자리 (잡음으로 판단되면 지우거나 앞 문장으로 되돌린다) */
-    let shownOwn = false;
+    let shownOwn = batch.slot !== undefined; // Live 가 먼저 띄웠을 수 있다
     let shownJoined = false;
     /** 번역이 처음 화면에 나온 시각 (자막 지연 = 말 끝 → 학생이 번역을 보기 시작한 때) */
     let translatedAt = 0;
@@ -429,45 +494,72 @@ export class Pipeline {
       emit(p, translator ? (target(p)?.translations ?? {}) : partialTranslations(p), false);
     };
 
+    /** 모델이 고장 나 그 답을 버릴 때: 보여준 번역을 바로 거둔다 (받아쓰기가 멀쩡하면 받아쓰기는 남긴다) */
+    const onDrop = () => {
+      if (!lastPartial || !lastShownKey) return;
+      const p: SegmentResult = { ...cleanResult(lastPartial), translations: {} };
+      lastPartial = null;
+      lastShownKey = '';
+      lastShownAt = 0;
+      translatedAt = 0;
+      if (this.deps.garble?.check(p, true).length) retract(p, false);
+      else emit(p, target(p)?.translations ?? {}, false);
+    };
+
     const wav = encodeWav(batch.pcm);
     const audioSec = durationSec(batch.pcm);
     let result: SegmentResult;
     try {
-      // 다시 보낸 구간(앞 요청이 실패함)은 없는 낱말이 있어도 그대로 쓴다: 한 문장에 요청을 2번 넘게 쓰지 않는다
-      result = cleanResult(await this.race(model, wav, audioSec, prompt, onPartial, !batch.retried));
+      // 다시 보낸 구간(앞 요청이 실패함)은 없는 낱말이 있어도 그대로 쓴다: 이미 늦은 문장이라 또 다시 받지 않는다
+      result = cleanResult(await this.race(model, wav, audioSec, prompt, onPartial, onDrop, !batch.retried));
     } catch (error) {
       // 받는 중 보여준 자막을 남기지 않는다 (실제 점검: 응답이 끊겨 다시 보냈더니 처음 보여준 '미국 지질조사국'이 번역 없이 화면에 남음).
       // 이어받던 앞 문장은 원래대로 되돌려 다시 이어받게 하고, 다시 보내면 같은 자리(말한 순서)에 쓴다
       retract(lastPartial ?? { lang: '', transcript: '', translations: {} }, false);
-      if (open) this.open = open;
+      reopen();
       batch.slot ??= { id: ownId, seq, ts: ownTs };
       throw error;
     }
     if (!result.transcript && lastPartial) result = cleanResult(lastPartial);
     let noise = this.noise(result, batch);
     // 언어를 잘못 붙였으면(예: 베트남어 문장을 ko 로) 화자를 정해 한 번 더 물어 필요한 번역을 받는다 (잡음이면 묻지 않는다)
-    const fix = !noise && batch.channel === 'auto' && translator === null ? scriptMismatch(result.lang, result.transcript) : null;
-    if (fix) {
-      const again = buildSegmentPrompt({ channel: fix, studentLanguages: s.studentLanguages, translate: true, glossary: s.glossary, context, continuation: fix === 'teacher' ? open?.transcript : undefined });
-      const model2 = this.deps.pool.pick() ?? model;
-      this.deps.quota.noteSent(model2);
-      try {
-        const r2 = cleanResult(await this.race(model2, wav, audioSec, again, () => undefined));
-        if (r2.transcript) result = { ...r2, lang: r2.lang || (fix === 'teacher' ? 'ko' : result.lang) };
-      } catch {
-        // 다시 묻기에 실패하면 처음 답을 그대로 쓴다
+    const fix = !noise && batch.channel === 'auto' ? scriptMismatch(result.lang, result.transcript) : null;
+    if (fix && translator) {
+      // Claude 가 번역하면 다시 물을 것 없이 누가 한 말인지만 바로잡는다
+      result = { ...result, lang: fix === 'teacher' ? 'ko' : guessLanguage(result.transcript, s.studentLanguages), translations: {} };
+    } else if (fix) {
+      const ask = async (channel: 'teacher' | 'student'): Promise<SegmentResult | null> => {
+        const again = buildSegmentPrompt({ channel, studentLanguages: s.studentLanguages, translate: true, glossary: s.glossary, context, continuation: channel === 'teacher' ? open?.transcript : undefined });
+        const other = this.deps.pool.pick() ?? model;
+        this.deps.quota.noteSent(other);
+        try {
+          const r = cleanResult(await this.race(other, wav, audioSec, again, () => undefined));
+          return r.transcript ? r : null;
+        } catch {
+          return null; // 다시 묻기에 실패하면 앞의 답을 그대로 쓴다
+        }
+      };
+      const second = await ask(fix);
+      if (second && fix === 'student' && mostlyHangul(second.transcript)) {
+        // 학생 말인 줄 알고 다시 물었는데 한국어였다: 교사 말이므로 학생 언어 번역까지 받는다
+        const third = await ask('teacher');
+        result = { ...(third && mostlyHangul(third.transcript) ? third : { ...second, translations: {} }), lang: 'ko' };
+      } else {
+        if (second) result = { ...second, lang: second.lang || (fix === 'teacher' ? 'ko' : result.lang) };
+        if (fix === 'student' && result.lang === 'ko') result = { ...result, lang: guessLanguage(result.transcript, s.studentLanguages) };
       }
-      if (fix === 'student' && result.lang === 'ko') result = { ...result, lang: '' };
       noise = this.noise(result, batch);
     }
     if (noise) {
       retract(result, false);
-      if (open) this.open = open; // 말소리가 없었으면 다음 구간이 이어받을 수 있게 되돌린다
+      reopen();
       return;
     }
 
     const speaker = speakerFor(batch.channel, result.lang);
     const lang = result.lang || (speaker === 'teacher' ? 'ko' : '');
+    // 모델이 새 말만 번역했으면 앞 문장과 이어진 말이 아니다: 앞 자막(번역 포함)은 그대로 두고 새 자막으로 낸다
+    if (open && !translator && target(result) && !keepsPrevious(open.translations, keep(result))) separate = true;
     const joined = target(result);
     const fullTranscript = joined ? `${joined.transcript} ${result.transcript}` : result.transcript;
     // 받는 중에 보여준 자리와 최종 자리가 다르면 (말한 사람 판단이 바뀐 경우) 앞서 보여준 쪽을 거둔다
@@ -506,8 +598,8 @@ export class Pipeline {
     // 교사 문장이 아직 안 끝났으면 다음 구간이 이어받는다 (너무 길어지면 끊는다)
     const parts = (joined?.parts ?? 0) + 1;
     // 확실하지 않은 구간은 기다리는 교사 문장 자리를 빼앗지 않는다 (새 마이크의 첫 구간처럼 기다리는 문장이 없으면 다음 구간이 이어받게 남긴다)
-    if (speaker === 'teacher' && result.complete === false && parts < MAX_JOINED_PARTS && (canJoin || !pendingOpen())) {
-      this.open = { id, seq: joined ? joined.seq : seq, ts: joined ? joined.ts : ownTs, transcript: fullTranscript, translations, parts, endedAt: this.now(), latencyMs };
+    if (speaker === 'teacher' && result.complete === false && parts < MAX_JOINED_PARTS && newest() && (canJoin || !pendingOpen())) {
+      this.open = { lastSeq: seq, id, seq: joined ? joined.seq : seq, ts: joined ? joined.ts : ownTs, transcript: fullTranscript, translations, parts, endedAt: this.now(), latencyMs };
     }
   }
 
@@ -526,8 +618,10 @@ export class Pipeline {
    * 그 요청은 버리고(화면에 보이지 않게) 다른 모델로 넘긴다.
    * checkGarble: 처음 보낸 요청의 답에 없는 낱말('адвайте', '입읐영녹체')이 보이면 그 답도 버리고 다른 모델로 다시 받는다.
    * 다른 모델의 답은 그대로 쓰고, 그 답에도 같은 낱말이 있으면 진짜 낱말(사전에 없는 이름·음역)로 기억한다.
+   * 다 받은 답을 버린 경우, 다른 모델이 제때 답하지 못하면 버린 답을 쓴다 (낱말 하나가 이상해도 문장을 잃는 것보다 낫다).
+   * onDrop: 화면에 내보내던 답을 고장으로 버릴 때 부른다.
    */
-  private race(primary: string, wav: Uint8Array, audioSec: number, prompt: string, onPartial: (p: SegmentResult) => void, checkGarble = false): Promise<SegmentResult> {
+  private race(primary: string, wav: Uint8Array, audioSec: number, prompt: string, onPartial: (p: SegmentResult) => void, onDrop: () => void = () => undefined, checkGarble = false): Promise<SegmentResult> {
     const { pool, quota } = this.deps;
     const garble = checkGarble ? this.deps.garble : undefined;
     let garbleGaveUp = false;
@@ -547,6 +641,9 @@ export class Pipeline {
     let leader: Attempt | null = null;
     let settled = false;
     let hedgeTimer: unknown = null;
+    /** 다른 답이 없을 때 쓸 답 (없는 낱말이 섞인 답, 빈 답) */
+    let spare: SegmentResult | null = null;
+    let spareTimer: unknown = null;
 
     return new Promise<SegmentResult>((resolve, reject) => {
       const tried = () => new Set(attempts.map((a) => a.model));
@@ -555,6 +652,7 @@ export class Pipeline {
       const finish = (fn: () => void) => {
         settled = true;
         if (hedgeTimer !== null) this.clearTimer(hedgeTimer);
+        if (spareTimer !== null) this.clearTimer(spareTimer);
         for (const a of attempts) {
           if (a.timer !== null) this.clearTimer(a.timer);
           if (!a.done) {
@@ -567,16 +665,24 @@ export class Pipeline {
       /** 실패(또는 포기)한 뒤: 다른 쪽을 기다리거나, 안 써 본 모델로 넘기거나, 끝낸다 */
       const afterFailure = (err: ProviderError) => {
         if (settled) return;
-        if (attempts.some((o) => !o.done)) return; // 다른 쪽 답을 기다린다
-        const next = FAILOVER.has(err.kind) && attempts.length < MAX_ATTEMPTS ? pool.pick(tried()) : null;
+        if (attempts.some((o) => !o.done)) {
+          // 다른 쪽 답을 기다린다. 한 번 더 보낸 모델이 한도 초과·없는 모델이었고 다른 쪽도 아직 말이 없으면, 남은 모델로 바꿔 보낸다
+          const other = !leader && !spare && attempts.length < MAX_ATTEMPTS && MODEL_BLOCKED.has(err.kind) ? pool.pick(tried()) : null;
+          if (other) start(other, false);
+          return;
+        }
+        const max = err.kind === 'network' ? MAX_NETWORK_ATTEMPTS : MAX_ATTEMPTS;
+        // 다른 모델이 없으면, 답을 버린 경우에만 같은 모델로 한 번 더 받는다
+        const next = FAILOVER.has(err.kind) && attempts.length < max ? pool.pick(tried()) ?? (spare?.transcript && attempts.length === 1 ? pool.pick() : null) : null;
         if (next) {
           start(next, false);
           return;
         }
-        finish(() => reject(err));
+        const last = spare;
+        finish(() => (last ? resolve(last) : reject(err)));
       };
       /** 늦거나 고장 난 요청을 끊고 다른 모델로 넘긴다 (서버는 이미 처리했을 수 있어 사용량에 넣는다) */
-      const giveUp = (a: Attempt, message: string) => {
+      const giveUp = (a: Attempt, message: string, broken = false) => {
         if (settled || a.done) return;
         a.timedOut = true;
         a.done = true;
@@ -586,7 +692,10 @@ export class Pipeline {
         quota.count(a.model);
         pool.recordFailure(a.model);
         pool.recordSlow(a.model, this.now() - a.startedAt);
-        if (leader === a) leader = null;
+        if (leader === a) {
+          leader = null;
+          if (broken) onDrop();
+        }
         const err = new ProviderError('server', message);
         err.model = a.model;
         afterFailure(err);
@@ -604,12 +713,12 @@ export class Pipeline {
           .transcribe(model, wav, prompt, (p) => {
             if (settled || a.done) return;
             if (p.looping || isGlitch(p.transcript)) {
-              giveUp(a, 'Gemini 가 엉뚱한 글을 만들어 다른 모델로 다시 받습니다');
+              giveUp(a, 'Gemini 가 엉뚱한 글을 만들어 다른 모델로 다시 받습니다', true);
               return;
             }
             if (garbled(a, p, true)) {
               garbleGaveUp = true;
-              giveUp(a, 'Gemini 가 없는 낱말을 만들어 다른 모델로 다시 받습니다');
+              giveUp(a, 'Gemini 가 없는 낱말을 만들어 다른 모델로 다시 받습니다', true);
               return;
             }
             if (!a.firstAt) {
@@ -634,7 +743,12 @@ export class Pipeline {
               // 받는 중에는 덜 온 마지막 낱말을 보지 않았으므로 다 받은 답을 한 번 더 본다
               if (garbled(a, r, false)) {
                 garbleGaveUp = true;
-                giveUp(a, 'Gemini 가 없는 낱말을 만들어 다른 모델로 다시 받습니다');
+                spare = r;
+                spareTimer = this.setTimer(() => {
+                  spareTimer = null;
+                  if (!settled && !leader) finish(() => resolve(r));
+                }, SPARE_WAIT_MS);
+                giveUp(a, 'Gemini 가 없는 낱말을 만들어 다른 모델로 다시 받습니다', true);
                 return;
               }
               a.done = true;
@@ -642,10 +756,21 @@ export class Pipeline {
               quota.count(model);
               const total = this.now() - a.startedAt;
               pool.recordSuccess(model, a.firstAt ? a.firstAt - a.startedAt : total, total);
-              if (!settled) {
-                if (garbleGaveUp && a !== attempts[0]) garble?.accept(r);
-                finish(() => resolve(r));
+              this.offlineUntil = 0;
+              if (settled) return;
+              if (!r.transcript) {
+                // 말이 없다는 빈 답이 먼저 와도, 다른 쪽이 아직 받는 중이면 그 답을 기다린다
+                if (attempts.some((o) => !o.done)) {
+                  spare ??= r;
+                  if (leader === a) leader = null;
+                  return;
+                }
+                const last = spare ?? r;
+                finish(() => resolve(last));
+                return;
               }
+              if (garbleGaveUp && a !== attempts[0]) garble?.accept(r);
+              finish(() => resolve(r));
             },
             (error: unknown) => {
               if (a.timedOut) return;
@@ -659,7 +784,10 @@ export class Pipeline {
               }
               // 한도 초과(429)·잘못된 키·연결 실패는 사용량에 잡히지 않는다
               if (!NOT_COUNTED.has(err.kind)) quota.count(model);
-              if (FAILOVER.has(err.kind)) pool.recordFailure(model, err.kind === 'network' ? 'network' : 'server');
+              if (err.kind === 'network') quota.unsend(model); // 서버에 닿지 않았다
+              else this.offlineUntil = 0;
+              if (err.kind === 'server') pool.recordFailure(model);
+              this.noteBlocked(model, err);
               if (leader === a) leader = null;
               // 연결·서버 오류면 아직 안 써 본 다른 모델로 바로 넘긴다
               afterFailure(err);
@@ -699,54 +827,77 @@ export class Pipeline {
     while (this.context.length > CONTEXT_SENTENCES) this.context.shift();
   }
 
-  private handleError(model: string, batch: QueueItem, error: unknown): void {
+  /** 한도 초과·없는 모델을 바로 기록한다 (다른 모델 답을 쓰게 되어 오류가 묻히는 경우에도) */
+  private noteBlocked(model: string, err: ProviderError): void {
     const { quota, pool } = this.deps;
+    if (err.kind === 'rate_limit') {
+      if (err.quota?.scope === 'perMinute' && err.quota.limit) quota.learn(model, 'perMinute', err.quota.limit);
+      quota.backoff(model, err.retryAfterMs ?? 30_000);
+    } else if (err.kind === 'daily_quota') {
+      if (err.quota?.limit) quota.learn(model, 'daily', err.quota.limit);
+      quota.markExhausted(model);
+    } else if (err.kind === 'model_not_found') {
+      pool.markGone(model);
+    }
+  }
+
+  private handleError(model: string, batch: QueueItem, error: unknown): void {
+    const { pool } = this.deps;
     const err = error instanceof ProviderError ? error : new ProviderError('other', String(error));
     switch (err.kind) {
-      case 'rate_limit': {
-        const ms = err.retryAfterMs ?? 30_000;
-        if (err.quota?.scope === 'perMinute' && err.quota.limit) quota.learn(model, 'perMinute', err.quota.limit);
-        quota.backoff(model, ms);
-        this.queue.unshift(batch); // 다른 모델이 비어 있으면 바로 그쪽으로 간다
+      case 'rate_limit':
+        this.requeue(batch); // 다른 모델이 비어 있으면 바로 그쪽으로 간다
         this.schedule(0);
         break;
-      }
       case 'daily_quota': {
-        if (err.quota?.limit) quota.learn(model, 'daily', err.quota.limit);
-        quota.markExhausted(model);
-        this.queue.unshift(batch);
+        this.requeue(batch);
         const next = pool.best();
         if (next && !pool.allExhausted()) this.status('warn', `${model} 의 오늘 무료 한도를 다 써서 ${next} 로 이어갑니다`);
         this.schedule(0);
         break;
       }
-      case 'network':
-      case 'server': {
-        if (!batch.retried) {
-          this.queue.unshift({ ...batch, retried: true, avoid: model });
-          this.schedule(pool.list().length > 1 ? 0 : 1_500);
+      case 'network': {
+        // 연결될 때까지 잠깐씩 다시 보내 본다 (모델 탓이 아니라 다른 모델로 바꿔도 같다)
+        this.offlineUntil = this.now() + OFFLINE_RETRY_MS;
+        if (this.now() - batch.enqueuedAt < OFFLINE_KEEP_MS) {
+          this.requeue(batch);
+          this.schedule(OFFLINE_RETRY_MS);
         } else {
-          this.status('error', `${err.message} — 이 발화는 건너뜁니다`);
+          this.discard([batch]);
+        }
+        if (this.now() - this.offlineNotifiedAt > 30_000) {
+          this.offlineNotifiedAt = this.now();
+          this.status('error', '인터넷 연결을 확인해 주세요. 연결되면 최근 1분 동안 한 말부터 이어서 자막을 만들어요.');
         }
         break;
       }
-      case 'model_not_found': {
-        pool.markGone(model);
+      case 'server':
+        if (!batch.retried) {
+          this.requeue({ ...batch, retried: true, avoid: model });
+          this.schedule(pool.list().length > 1 ? 0 : 1_500);
+        } else {
+          this.discard([batch]);
+          this.status('error', `${err.message} — 이 발화는 건너뜁니다`);
+        }
+        break;
+      case 'model_not_found':
         if (pool.list().length === 0) {
-          this.queue = [];
+          this.dropQueue();
+          this.discard([batch]);
           this.fatal(`'${model}' 모델을 이 키로 쓸 수 없습니다. API 키 화면에서 '연결 테스트'를 눌러 주세요.`);
         } else {
-          this.queue.unshift(batch);
+          this.requeue(batch);
           this.status('warn', `'${model}' 모델을 더 이상 쓸 수 없어 다른 모델로 바꿉니다`);
           this.schedule(0);
         }
         break;
-      }
       case 'auth':
-        this.queue = [];
+        this.dropQueue();
+        this.discard([batch]);
         this.fatal(`${err.message}. 설정에서 키를 확인해 주세요.`);
         break;
       default:
+        this.discard([batch]);
         this.status('error', `${err.message} — 이 발화는 건너뜁니다`);
     }
   }

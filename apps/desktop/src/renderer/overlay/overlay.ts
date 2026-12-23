@@ -18,7 +18,7 @@ let settings: Settings | null = null;
 const captions = new Map<string, Caption>();
 let fadeTimer: ReturnType<typeof setTimeout> | undefined;
 
-function line(className: string, text: string, tag?: string, rtl = false): HTMLElement {
+function line(className: string, text: string, lang: string, tag?: string): HTMLElement {
   const div = document.createElement('div');
   div.className = `line ${className}`;
   if (tag) {
@@ -29,37 +29,39 @@ function line(className: string, text: string, tag?: string, rtl = false): HTMLE
   }
   const body = document.createElement('span');
   body.textContent = text;
+  body.lang = lang; // 한자는 그 언어의 글꼴로
   div.append(body);
-  if (rtl) div.dir = 'rtl';
+  if (languageInfo(lang)?.rtl) div.dir = 'rtl';
   return div;
 }
 
-function renderCaption(c: Caption, old: boolean): HTMLElement {
+function renderCaption(c: Caption): HTMLElement {
   const box = document.createElement('div');
-  box.className = `cap ${c.speaker}${old ? ' old' : ''}${c.final ? '' : ' partial'}`;
+  box.className = `cap ${c.speaker}${c.final ? '' : ' partial'}`;
   const s = settings;
   if (!s) return box;
   if (c.speaker === 'teacher') {
-    if (s.showKoreanOnOverlay || s.overlayLanguages.length === 0) box.append(line('ko', c.transcript));
+    if (s.showKoreanOnOverlay || s.overlayLanguages.length === 0) box.append(line('ko', c.transcript, 'ko'));
     s.overlayLanguages.forEach((code, i) => {
       const text = c.translations[code];
-      const info = languageInfo(code);
-      if (text) box.append(line(`tr c${i}`, text, info?.native ?? code, info?.rtl));
+      if (text) box.append(line(`tr c${i}`, text, code, languageInfo(code)?.native ?? code));
     });
   } else {
     const info = languageInfo(c.lang);
     const who = document.createElement('div');
     who.className = 'who';
-    who.textContent = `🙋 학생 · ${info?.ko ?? c.lang}`;
-    box.append(who, line('ko', c.translations.ko ?? c.transcript));
-    if (c.translations.ko) box.append(line('orig', c.transcript, undefined, info?.rtl));
+    who.textContent = `학생 (${info?.ko ?? c.lang})`;
+    box.append(who, c.translations.ko ? line('ko', c.translations.ko, 'ko') : line('ko', c.transcript, c.lang));
+    if (c.translations.ko) box.append(line('orig', c.transcript, c.lang));
   }
   return box;
 }
 
 function render(): void {
-  const recent = [...captions.values()].sort((a, b) => a.seq - b.seq).slice(-SHOWN);
-  stack.replaceChildren(...recent.map((c, i) => renderCaption(c, i < recent.length - 1)));
+  // 보여줄 줄이 아직 없는 자막(한국어 줄을 껐는데 번역이 아직 안 온 경우)은 빈 상자로 띄우지 않는다
+  const boxes = [...captions.values()].sort((a, b) => a.seq - b.seq).map(renderCaption).filter((box) => box.childElementCount > 0).slice(-SHOWN);
+  boxes.forEach((box, i) => box.classList.toggle('old', i < boxes.length - 1));
+  stack.replaceChildren(...boxes);
 }
 
 function show(c: Caption): void {
@@ -69,13 +71,21 @@ function show(c: Caption): void {
     return;
   }
   captions.set(c.id, c);
+  revealed = false;
   // 오래된 자막은 지운다
   const keep = new Set([...captions.values()].sort((a, b) => b.seq - a.seq).slice(0, SHOWN + 2).map((x) => x.id));
   for (const id of captions.keys()) if (!keep.has(id)) captions.delete(id);
   render();
+  armFade(FADE_AFTER_MS);
+}
+
+/** 자막을 보이고, ms 뒤 다시 숨긴다 */
+function armFade(ms: number): void {
   stack.classList.remove('faded');
   clearTimeout(fadeTimer);
-  fadeTimer = setTimeout(() => stack.classList.add('faded'), FADE_AFTER_MS);
+  fadeTimer = setTimeout(() => {
+    if (!frame.classList.contains('moving')) stack.classList.add('faded');
+  }, ms);
 }
 
 function applySettings(next: Settings): void {
@@ -98,16 +108,31 @@ function reportTools(): void {
   api.setOverlayTools(rects);
 }
 
+/** 사라졌던 자막이 마우스·옮기기 때문에 다시 보였는지 (끝나면 다시 숨긴다) */
+let revealed = false;
+
+function reveal(): void {
+  revealed ||= stack.classList.contains('faded');
+  stack.classList.remove('faded');
+}
+
+function unreveal(): void {
+  if (revealed) armFade(1_000);
+  revealed = false;
+}
+
 function showTools(): void {
   frame.classList.add('hover');
-  stack.classList.remove('faded');
+  reveal();
   clearTimeout(hoverTimer);
 }
 
 function hideToolsSoon(ms: number): void {
   clearTimeout(hoverTimer);
   hoverTimer = setTimeout(() => {
-    if (!dragging) frame.classList.remove('hover');
+    if (dragging) return;
+    frame.classList.remove('hover');
+    unreveal();
   }, ms);
 }
 
@@ -164,7 +189,8 @@ api.onCaption(show);
 api.onOverlayMoveMode((on) => {
   frame.classList.toggle('moving', on);
   $('moveHint').classList.toggle('hidden', !on);
-  if (on) stack.classList.remove('faded');
+  if (on) reveal();
+  else unreveal();
 });
 void api.getSettings().then((s) => {
   applySettings(s);

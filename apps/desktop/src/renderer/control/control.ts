@@ -1,4 +1,4 @@
-// 교사용 컨트롤 패널: 처음 설정 마법사, 수업 화면(큰 시작 버튼·실시간 자막·남은 무료 사용량), 설정 화면들
+// 교사용 컨트롤 창: 처음 안내와 처음 설정, 수업 화면(칠판 모양 자막 기록·시작 버튼), 사용 방법, 설정 화면들
 import type {
   AihubDataset,
   AihubDetail,
@@ -17,10 +17,11 @@ import type {
   StatusMessage,
   StudentLinkStatus,
 } from '../../shared/types';
-import { STUDENT_LANGUAGES, languageInfo } from '../../shared/languages';
+import { MAX_OVERLAY_LANGUAGES, MAX_STUDENT_LANGUAGES, STUDENT_LANGUAGES, languageInfo, toggleStudentLanguage } from '../../shared/languages';
 import { MicCapture, listMicrophones } from '../audio/capture';
 import { CLAUDE_MODELS } from '../../shared/claude-models';
 import { liveTranslateModels } from '../../shared/live';
+import { GuideTour, markGuideDone, renderGuidePage } from './guide';
 import '../global';
 
 const api = window.api;
@@ -28,6 +29,10 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getEleme
 
 let settings: Settings;
 let listening = false;
+/** 수업 상태. 시작·끝내기는 겹치지 않게 이 값으로 막는다 (겹치면 마이크가 두 번 열려 같은 말을 두 번 보낸다) */
+let phase: 'idle' | 'starting' | 'on' | 'stopping' = 'idle';
+/** 시작하는 도중에 멈추라고 했다 */
+let startCancelled = false;
 let captures: MicCapture[] = [];
 let pressure: QuotaPressure = 'normal';
 let overlayVisible = true;
@@ -40,6 +45,7 @@ const VOICE_LEARN_HINT_FRAMES = 250;
 /** 목소리를 익힌 때 (익혔다는 안내를 몇 초 동안 수업 화면에 둔다) */
 let voiceLearnedAt = -Infinity;
 const VOICE_LEARNED_NOTE = '목소리를 익혔어요 ✓ 이제 말하면 자막이 떠요. 이보다 한참 작은 소리(멀리서 떠드는 소리)는 보내지 않아요.';
+const LISTENING_NOTE = '평소처럼 말하세요. 말이 끝나고 보통 1~2초 뒤 자막이 떠요.';
 const levels = { teacher: -90, student: -90 };
 /** 마이크마다 지금 말소리로 받는 문턱(dB)과 마지막으로 말소리를 받은 시각 */
 const gates = { teacher: -90, student: -90 };
@@ -61,12 +67,22 @@ async function save(patch: Partial<Settings>): Promise<void> {
   if ('micSensitivity' in patch) {
     for (const c of [...captures, micTest, wizCapture]) c?.setSensitivity(settings.micSensitivity);
   }
-  if (micChanged && listening) await restartCaptures();
+  if (micChanged && phase !== 'idle') await restartCaptures('마이크 설정을 바꿔 다시 연결했습니다.');
 }
 
 // ── 마이크별 교사 목소리 크기 (먼 잡담을 거르는 기준) ───────────
 
-const micKey = (deviceId: string) => deviceId || 'default';
+/** 마지막으로 본 마이크 목록에서 'Windows 기본 마이크'가 실제로 어느 장치인지 */
+let defaultMicId = '';
+function noteDefaultMic(devices: MediaDeviceInfo[]): void {
+  const base = devices.find((d) => d.kind === 'audioinput' && d.deviceId === 'default');
+  const same = devices.filter((d) => d.kind === 'audioinput' && d.deviceId !== 'default' && d.deviceId !== 'communications' && base?.groupId && d.groupId === base.groupId);
+  // 한 사운드 카드에 입력이 여러 개면 묶음이 같다: 이름이 '기본값 - (이름)'처럼 끝나는 쪽을 고른다
+  defaultMicId = (same.find((d) => d.label !== '' && base?.label.endsWith(d.label)) ?? (same.length === 1 ? same[0] : undefined))?.deviceId ?? '';
+}
+
+/** 목소리 크기는 실제 마이크마다 따로 기억한다 ('기본 마이크'로 골랐으면 지금 기본인 장치) */
+const micKey = (deviceId: string) => deviceId || defaultMicId || 'default';
 
 function voiceLevelFor(deviceId: string): number | null {
   return settings.micVoiceLevels[micKey(deviceId)] ?? null;
@@ -86,8 +102,8 @@ function saveVoiceLevels(): void {
 }
 const flushVoiceLevels = debounce(saveVoiceLevels, 5_000);
 
-function rememberVoiceLevel(deviceId: string, db: number): void {
-  const key = micKey(deviceId);
+/** key: 마이크를 연 때의 micKey (여는 동안 Windows 기본 마이크가 바뀌어도 들은 장치에 적는다) */
+function rememberVoiceLevel(key: string, db: number): void {
   pendingVoice.set(key, Math.round(db * 10) / 10);
   // 처음 익힌 목소리는 바로 저장한다 (곧바로 끄더라도 다음 수업에 다시 익히지 않게)
   if (settings.micVoiceLevels[key] === undefined) saveVoiceLevels();
@@ -110,13 +126,25 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', text 
 }
 
 function showPage(name: string): void {
-  document.querySelectorAll<HTMLElement>('.nav').forEach((b) => b.classList.toggle('active', b.dataset.page === name));
+  document.querySelectorAll<HTMLElement>('.nav').forEach((b) => {
+    b.classList.toggle('active', b.dataset.page === name);
+    b.toggleAttribute('aria-current', b.dataset.page === name);
+  });
   document.querySelectorAll<HTMLElement>('.page').forEach((p) => p.classList.toggle('active', p.dataset.page === name));
+  document.body.dataset.page = name;
+  $('content').scrollTop = 0;
+  if (name === 'live') $('log').scrollTop = $('log').scrollHeight; // 숨은 동안 온 자막까지
+  if (name !== 'mic') void stopMicTest();
+}
+
+/** 안내·설정 창이 떠 있는 동안 뒤 화면은 누르거나 Tab 으로 갈 수 없게 */
+function syncModal(): void {
+  $('shell').inert = [...document.querySelectorAll('.modal')].some((m) => !m.classList.contains('hidden'));
 }
 
 // ── 화면 그리기 ────────────────────────────────────────────────
 
-function chip(label: string, sub: string, checked: boolean, onChange: (on: boolean) => void, disabled = false): HTMLLabelElement {
+function chip(label: string, sub: string, checked: boolean, onChange: (on: boolean) => void, disabled = false, lang = ''): HTMLLabelElement {
   const wrap = el('label', 'chip');
   const input = el('input');
   input.type = 'checkbox';
@@ -124,22 +152,38 @@ function chip(label: string, sub: string, checked: boolean, onChange: (on: boole
   input.disabled = disabled;
   input.addEventListener('change', () => onChange(input.checked));
   const span = el('span', '', label);
-  if (sub) span.append(el('small', '', sub));
+  if (sub) {
+    const small = el('small', '', sub);
+    if (lang) small.lang = lang;
+    span.append(small);
+  }
   wrap.append(input, span);
   return wrap;
+}
+
+/** 학생 언어 고르기 칩 (학생 언어 화면·처음 설정 공용). 바꿀 수 없으면 원래대로 다시 그린다 */
+function languageChip(l: (typeof STUDENT_LANGUAGES)[number], redraw: () => void): HTMLLabelElement {
+  const checked = settings.studentLanguages.includes(l.code);
+  const full = settings.studentLanguages.length >= MAX_STUDENT_LANGUAGES;
+  return chip(l.ko, l.native, checked, (on) => {
+    const next = toggleStudentLanguage(settings, l.code, on);
+    if (next) void save(next).then(redraw);
+    else redraw(); // 최소 하나는 남긴다
+  }, full && !checked, l.code);
+}
+
+function languageLimitNote(): string {
+  const n = settings.studentLanguages.length;
+  return n >= MAX_STUDENT_LANGUAGES ? `${MAX_STUDENT_LANGUAGES}개까지 고를 수 있어요. 다른 언어를 고르려면 하나를 빼 주세요.` : `${n}개 골랐어요 (최대 ${MAX_STUDENT_LANGUAGES}개)`;
 }
 
 function renderLanguages(): void {
   $('studentLangs').replaceChildren(
     ...STUDENT_LANGUAGES.map((l) =>
-      chip(l.ko, l.native, settings.studentLanguages.includes(l.code), (on) => {
-        const next = on ? [...settings.studentLanguages, l.code] : settings.studentLanguages.filter((c) => c !== l.code);
-        if (next.length === 0) return render(); // 최소 하나는 남긴다
-        const overlay = on && settings.overlayLanguages.length < 3 ? [...settings.overlayLanguages, l.code] : settings.overlayLanguages;
-        void save({ studentLanguages: next, overlayLanguages: overlay });
-      }),
+      languageChip(l, render),
     ),
   );
+  $('langLimit').textContent = languageLimitNote();
   $('overlayLangs').replaceChildren(
     ...settings.studentLanguages.map((code) => {
       const on = settings.overlayLanguages.includes(code);
@@ -147,7 +191,7 @@ function renderLanguages(): void {
       return chip(info?.ko ?? code, info?.native ?? '', on, (checked) => {
         const next = checked ? [...settings.overlayLanguages, code] : settings.overlayLanguages.filter((c) => c !== code);
         void save({ overlayLanguages: next });
-      }, !on && settings.overlayLanguages.length >= 3);
+      }, !on && settings.overlayLanguages.length >= MAX_OVERLAY_LANGUAGES, code);
     }),
   );
 }
@@ -221,22 +265,24 @@ function render(): void {
   $<HTMLSelectElement>('studentMic').value = settings.studentMicId;
   $('meterStudentWrap').classList.toggle('hidden', !settings.studentMicId);
   renderQuick();
-  renderReady();
+  renderGuideDone();
 }
 
 /** 수업 화면 위쪽 빠른 설정 칸 */
 function renderQuick(): void {
   const langs = settings.studentLanguages.map((c) => languageInfo(c)?.ko ?? c);
-  $('quickLangs').textContent = langs.length > 3 ? `${langs.slice(0, 3).join(' · ')} 외 ${langs.length - 3}` : langs.join(' · ');
+  $('quickLangs').textContent = langs.length > 3 ? `${langs.slice(0, 3).join(', ')} 외 ${langs.length - 3}` : langs.join(', ');
   const mic = $<HTMLSelectElement>('teacherMic');
   const micName = mic.selectedOptions[0]?.textContent || '기본 마이크';
-  $('quickMic').textContent = `${micName}${settings.teacherMicMode === 'auto' ? ' · 교사+학생' : ' · 교사 전용'}`;
+  $('quickMic').textContent = `${micName}${settings.teacherMicMode === 'auto' ? '' : ' (교사 전용)'}`;
+  $('quickMic').title = micName;
   const where = settings.overlayAnchor ? ANCHOR_LABEL[settings.overlayAnchor] : '직접 옮긴 곳';
-  $('quickOverlay').textContent = `${where}${overlayVisible ? '' : ' · 숨김'}`;
+  $('quickOverlay').textContent = `${where}${overlayVisible ? '' : ' (숨김)'}`;
 }
 
-async function renderMics(): Promise<void> {
+async function renderMics(): Promise<MediaDeviceInfo[]> {
   const mics = await listMicrophones();
+  noteDefaultMic(mics);
   const option = (value: string, label: string) => Object.assign(el('option'), { value, textContent: label });
   const named = mics.map((m, i) => option(m.deviceId === 'default' ? '' : m.deviceId, m.label || `마이크 ${i + 1}`));
   const teacher = $<HTMLSelectElement>('teacherMic');
@@ -245,6 +291,7 @@ async function renderMics(): Promise<void> {
   student.replaceChildren(option('', '사용 안 함'), ...named.map((o) => o.cloneNode(true) as HTMLOptionElement).filter((o) => o.value !== ''));
   teacher.value = settings.teacherMicId;
   student.value = settings.studentMicId;
+  return mics;
 }
 
 let lastQuota: QuotaStatus | null = null;
@@ -270,7 +317,9 @@ function renderQuota(q: QuotaStatus): void {
   lastQuota = q;
   pressure = q.pressure;
   const leftPct = q.limit > 0 ? Math.max(0, Math.min(100, (q.remaining / q.limit) * 100)) : 0;
-  const reset = new Date(q.resetAt).toLocaleTimeString('ko-KR', { hour: 'numeric', minute: '2-digit' });
+  const resetAt = new Date(q.resetAt);
+  const day = resetAt.toDateString() === new Date().toDateString() ? '오늘' : '내일';
+  const reset = `${day} ${resetAt.toLocaleTimeString('ko-KR', { hour: 'numeric', minute: '2-digit' })}`;
   const minutes = q.pressure === 'exhausted' ? '오늘 다 씀' : formatMinutes(q.minutesLeft);
 
   $('quotaBar').style.width = `${leftPct}%`;
@@ -278,26 +327,18 @@ function renderQuota(q: QuotaStatus): void {
   const box = $('quota');
   box.classList.toggle('saving', q.pressure === 'saving');
   box.classList.toggle('exhausted', q.pressure === 'exhausted');
-  box.title = `오늘 ${q.used.toLocaleString()} / ${q.limit.toLocaleString()}회 사용 · ${reset}에 다시 채워짐`;
+  box.title = `오늘 ${q.used.toLocaleString()} / ${q.limit.toLocaleString()}회 사용, ${reset}에 다시 채워짐`;
 
-  const ring = $('usageRing');
-  ring.style.setProperty('--p', String(Math.round(leftPct)));
-  ring.classList.toggle('saving', q.pressure === 'saving');
-  ring.classList.toggle('exhausted', q.pressure === 'exhausted');
-  $('usagePct').textContent = `${Math.round(leftPct)}%`;
-  $('usageMinutes').textContent = minutes === '오늘 다 씀' ? minutes : `${minutes} 수업`;
-  $('usageDetail').textContent = `${q.used.toLocaleString()} / ${q.limit.toLocaleString()}회 사용 · ${reset} 초기화`;
-
-  $('usageReset').textContent = `오늘 ${reset}에 다시 채워짐`;
+  $('usageReset').textContent = `${reset}에 다시 채워져요`;
   const ready = q.models.filter((m) => m.state !== 'gone' && m.state !== 'exhausted').length;
   $('usageSummary').textContent = q.pressure === 'exhausted'
-    ? `오늘 무료 사용량을 모두 썼어요. ${reset}에 다시 채워집니다.`
-    : `지금 속도로 ${formatMinutes(q.minutesLeft)} 더 수업할 수 있어요 · 모델 ${ready}개 사용 중`;
+    ? `오늘 무료 사용량을 모두 썼어요. ${reset}에 다시 채워져요.`
+    : `지금 속도로 ${formatMinutes(q.minutesLeft)} 더 수업할 수 있어요. 모델 ${ready}개를 쓰는 중이에요.`;
   $('modelRows').replaceChildren(
     ...q.models.map((m) => {
       const tr = el('tr', `st-${m.state}${m.id === q.model ? ' current' : ''}`);
       const name = el('td', 'name', m.id);
-      if (m.id === q.model) name.append(el('em', 'tag free', '지금'));
+      if (m.id === q.model) name.append(el('em', 'tag', '지금 쓰는 중'));
       tr.append(
         name,
         el('td', 'state', MODEL_STATE[m.state]),
@@ -329,7 +370,7 @@ function renderLiveModels(): void {
 
 const LIVE_BADGE: Record<LiveStatus['state'], string> = {
   off: '꺼짐',
-  idle: '켜짐 · 수업 시작 때 연결',
+  idle: '켜짐, 수업 시작 때 연결',
   connecting: '연결 중',
   on: 'Live 로 자막 만드는 중',
   fallback: '지금 방식으로 바뀜',
@@ -347,13 +388,12 @@ function renderLive(status: LiveStatus): void {
 }
 
 function renderLatency(ms: number | null): void {
-  const live = liveStatus?.state === 'on' ? 'Live · ' : '';
+  const live = liveStatus?.state === 'on' ? 'Live 모드: ' : '';
   const text = listening && ms !== null ? `${live}말이 끝나고 약 ${(ms / 1000).toFixed(1)}초 뒤 번역이 보여요` : '';
-  $('topLatency').textContent = text;
   // 목소리를 익히는 동안과 막 익힌 뒤 잠깐은 그 안내를 그대로 둔다
   if (!listening || voiceLearning) return;
   $('heroSub').textContent =
-    performance.now() - voiceLearnedAt < 10_000 ? VOICE_LEARNED_NOTE : text || '말하면 몇 초 안에 자막이 떠요. 자막 창 위에 마우스를 올리면 멈출 수 있어요.';
+    performance.now() - voiceLearnedAt < 10_000 ? VOICE_LEARNED_NOTE : text || LISTENING_NOTE;
 }
 
 function renderLink(link: StudentLinkStatus): void {
@@ -381,7 +421,7 @@ function renderLink(link: StudentLinkStatus): void {
     row.append(code, copy);
     box.append(row);
   }
-  box.append(el('span', 'count', `지금 접속한 학생 PC ${link.clients}대`));
+  box.append(el('span', 'count', `지금 접속한 학생 PC: ${link.clients}대`));
 }
 
 // ── 실시간 자막 기록 ───────────────────────────────────────────
@@ -394,15 +434,25 @@ function captionCard(c: Caption): HTMLElement {
   box.dataset.seq = String(c.seq);
   const meta = el('div', 'meta');
   meta.append(
-    el('span', 'who', c.speaker === 'teacher' ? '교사' : `학생 · ${languageInfo(c.lang)?.ko ?? c.lang}`),
+    el('span', 'who', c.speaker === 'teacher' ? '교사' : `학생 (${languageInfo(c.lang)?.ko ?? c.lang})`),
     el('span', '', new Date(c.ts).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', second: '2-digit' })),
   );
-  if (c.final) meta.append(el('span', '', `${(c.latencyMs / 1000).toFixed(1)}초`));
-  box.append(meta, el('div', 'text', c.transcript));
+  if (c.final) {
+    const took = el('span', '', `${(c.latencyMs / 1000).toFixed(1)}초`);
+    took.title = '말이 끝나고 자막이 나오기까지 걸린 시간';
+    meta.append(took);
+  }
+  const text = el('div', 'text', c.transcript);
+  text.lang = c.lang;
+  box.append(meta, text);
   for (const [code, value] of Object.entries(c.translations)) {
-    const tr = el('div', 'tr');
-    tr.append(el('b', '', languageInfo(code)?.ko ?? code), el('span', '', value));
-    if (languageInfo(code)?.rtl) tr.dir = 'rtl';
+    // 자막 창에 뜨는 언어는 자막 창과 같은 색으로
+    const color = settings.overlayLanguages.indexOf(code);
+    const tr = el('div', `tr${color >= 0 ? ` c${color}` : ''}`);
+    const body = el('span', '', value);
+    body.lang = code;
+    tr.append(el('b', '', languageInfo(code)?.ko ?? code), body);
+    if (languageInfo(code)?.rtl) body.dir = 'rtl';
     box.append(tr);
   }
   return box;
@@ -413,6 +463,7 @@ function addCaption(c: Caption): void {
     // 받는 중에 보여줬지만 잡음으로 판단된 자막
     shown.get(c.id)?.remove();
     shown.delete(c.id);
+    if (shown.size === 0) showEmptyLog();
     return;
   }
   const log = $('log');
@@ -435,14 +486,19 @@ function addCaption(c: Caption): void {
     first.remove();
   }
   if (atBottom) log.scrollTop = log.scrollHeight;
+  renderBoard();
+}
+
+/** 시작 전이고 자막 기록도 없으면 칠판 한가운데에 시작 버튼을 크게 둔다 */
+function renderBoard(): void {
+  $('board').classList.toggle('ready', !listening && shown.size === 0);
+  $('clearLog').classList.toggle('hidden', shown.size === 0);
 }
 
 function showEmptyLog(): void {
   shown.clear();
-  const empty = el('div', 'empty-state');
-  empty.innerHTML = '<svg viewBox="0 0 24 24"><rect width="18" height="14" x="3" y="5" rx="3"/><path d="M7 15h4M15 15h2M7 11h2M13 11h4"/></svg>';
-  empty.append(el('p', '', "'수업 시작'을 누르고 말하면 여기에 자막이 나와요."));
-  $('log').replaceChildren(empty);
+  $('log').replaceChildren(el('p', 'empty-state', '말하면 여기에 자막이 쌓여요.'));
+  renderBoard();
 }
 
 function addMessage(m: StatusMessage): void {
@@ -472,46 +528,36 @@ function note(level: StatusMessage['level'], text: string): void {
 // ── 듣기 시작/정지 ─────────────────────────────────────────────
 
 function renderListening(): void {
+  const starting = phase === 'starting';
   $('startStop').classList.toggle('stop', listening);
-  $('startStopLabel').textContent = listening ? '수업 끝내기' : '수업 시작';
+  $('startStopLabel').textContent = starting ? '시작하는 중' : listening ? '수업 끝내기' : '수업 시작';
+  $('bigStartLabel').textContent = starting ? '시작하는 중' : listening ? '수업 끝내기' : hasGeminiKey ? '수업 시작' : '처음 설정 열기';
+  $('board').classList.toggle('no-key', !hasGeminiKey);
+  $('meters').classList.toggle('hidden', !listening);
+  renderBoard();
   const learning = listening && voiceLearning !== null;
-  $('state').className = `status-pill ${listening ? 'on' : 'off'}`;
-  $('stateText').textContent = learning ? '목소리 익히는 중' : listening ? '듣는 중' : '대기 중';
-  const big = $('bigStart');
-  big.classList.toggle('stop', listening);
-  big.setAttribute('aria-label', listening ? '수업 끝내기' : '수업 시작');
-  document.querySelector('.hero')?.classList.toggle('on', listening);
+  $('state').className = `status ${listening ? 'on' : 'off'}`;
+  $('stateText').textContent = starting ? '시작하는 중' : learning ? '목소리 익히는 중' : listening ? '듣는 중' : '대기 중';
+  $('bigStart').classList.toggle('stop', listening);
   $('skipVoiceLearn').classList.toggle('hidden', !learning);
   if (learning) {
     $('heroTitle').textContent = '선생님 목소리를 익히는 중이에요';
     $('heroSub').textContent = voiceLearning?.hinted
       ? '아직 목소리를 익히지 못했어요. 마이크 가까이에서 평소처럼 한 문장 말하거나, 아래 버튼을 눌러 바로 시작하세요.'
-      : '이 마이크로는 처음이라 목소리 크기부터 익혀요. 평소 수업하듯 한 문장 말해 주세요 — 익히면 바로 자막이 떠요.';
+      : '이 마이크로는 처음이라 목소리 크기부터 익혀요. 평소 수업하듯 한 문장 말해 주세요. 익히면 바로 자막이 떠요.';
     renderLatency(null);
     return;
   }
   $('heroTitle').textContent = listening ? '듣고 있어요' : hasGeminiKey ? '수업을 시작할 준비가 됐어요' : '먼저 Gemini 키가 필요해요';
   $('heroSub').textContent = listening
-    ? '말하면 몇 초 안에 자막이 떠요. 자막 창 위에 마우스를 올리면 멈출 수 있어요.'
-    : hasGeminiKey ? '가운데 버튼을 누르면 선생님 말이 학생 언어 자막으로 떠요.' : '처음 설정에서 무료 키를 넣으면 바로 쓸 수 있어요 (약 3분).';
+    ? LISTENING_NOTE
+    : hasGeminiKey ? '수업 시작을 누르고 말하면 학생 언어 자막이 떠요.' : '처음 설정에서 무료 키를 넣으면 바로 쓸 수 있어요. 3분이면 끝나요.';
   renderLatency(lastQuota?.recentLatencyMs ?? null);
 }
 
-/** 수업을 시작하기 전에 할 일 */
-function renderReady(): void {
-  const items: { text: string; action: string; go: () => void }[] = [];
-  if (!hasGeminiKey) items.push({ text: 'Gemini 무료 키를 넣어 주세요', action: '처음 설정 열기', go: () => openWizard(1) });
-  $('readyList').classList.toggle('hidden', items.length === 0);
-  $('readyItems').replaceChildren(
-    ...items.map((i) => {
-      const row = el('div', 'ready-item');
-      const b = el('button', 'btn primary sm', i.action);
-      b.type = 'button';
-      b.addEventListener('click', i.go);
-      row.append(el('span', '', i.text), b);
-      return row;
-    }),
-  );
+/** 사용 방법의 준비 항목 가운데 이미 마친 것 */
+function renderGuideDone(): void {
+  markGuideDone({ key: hasGeminiKey, langs: settings.onboarded, mic: voiceLevelFor(settings.teacherMicId) !== null });
 }
 
 // ── 소리 크기 막대 ─────────────────────────────────────────────
@@ -520,7 +566,7 @@ const BAR_COUNT = 24;
 /** 이 시간 안에 말소리를 받았으면 '말하는 중'으로 칠한다 */
 const SPEAKING_HOLD_MS = 200;
 
-/** 소리 크기 막대: 말소리로 받은 막대는 초록, 문턱 선(gate)이 있으면 그 위로 올라온 말소리만 보낸다 */
+/** 소리 크기 막대: 말소리로 알아들은 막대는 초록. 문턱 선(gate) 아래의 소리는 자막으로 보내지 않는다 */
 interface LevelView {
   bars: HTMLElement[];
   history: { v: number; on: boolean }[];
@@ -534,7 +580,7 @@ function makeBars(id: string, withGate = false): LevelView {
   let gate: HTMLElement | null = null;
   if (withGate) {
     gate = el('s', 'gate hidden'); // 마이크를 여는 동안만 보인다
-    gate.title = '이 선 위로 올라온 말소리만 자막으로 보내요';
+    gate.title = '이 선보다 작은 소리는 자막으로 보내지 않아요';
     box.append(gate);
     box.classList.add('with-gate');
   }
@@ -596,9 +642,23 @@ function applyTuning(): void {
   for (const c of captures) c.setTuning(settings.latencyMode, pressure);
 }
 
+/** 마이크를 열고 닫는 일은 한 번에 하나씩 */
+let captureWork: Promise<unknown> = Promise.resolve();
+function inTurn(work: () => Promise<void>): Promise<void> {
+  const run = captureWork.then(work);
+  captureWork = run.catch(() => undefined);
+  return run;
+}
+
+/** 지금 듣는 마이크 (저장된 마이크가 빠져 있으면 설정과 다르다) */
+let usingTeacherMic = '';
+let usingStudentMic = '';
+
 async function startCaptures(): Promise<void> {
   // 저장된 마이크가 빠져 있으면: 교사 마이크는 기본 마이크로, 학생 마이크는 건너뛴다
-  const present = new Set((await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audioinput').map((d) => d.deviceId));
+  const devices = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audioinput');
+  const present = new Set(devices.map((d) => d.deviceId));
+  noteDefaultMic(devices);
   let teacherMic = settings.teacherMicId;
   if (teacherMic && !present.has(teacherMic)) {
     note('warn', '설정한 교사 마이크를 찾지 못해 기본 마이크를 씁니다.');
@@ -613,9 +673,19 @@ async function startCaptures(): Promise<void> {
   const specs: { deviceId: string; channel: Channel; meter: 'teacher' | 'student' }[] = [
     { deviceId: teacherMic, channel: teacherChannel, meter: 'teacher' },
   ];
+  usingStudentMic = studentMic;
+  // '기본 마이크'는 이름만 다를 뿐 다른 항목과 같은 장치일 수 있다: 같은 마이크를 두 번 열면 한 말이 자막 두 개로 나온다
+  if (studentMic && studentMic === (teacherMic || defaultMicId)) {
+    note('warn', '교사 마이크와 학생 마이크가 같은 장치라 하나로만 듣습니다. 한 마이크를 같이 쓰면 마이크 화면에서 교사·학생 같이 쓰기를 골라 주세요.');
+    studentMic = '';
+  }
+  usingTeacherMic = teacherMic;
   if (studentMic && studentMic !== teacherMic) specs.push({ deviceId: studentMic, channel: 'student', meter: 'student' });
   for (const spec of specs) {
     let warmAt = 0;
+    let streamed = -1;
+    let streamLive = false;
+    const key = micKey(spec.deviceId);
     // 교사 마이크인데 이 마이크의 목소리 크기를 아직 모르면, 한 문장 들어 익힐 때까지 자막을 보내지 않는다
     const hold = spec.meter === 'teacher' && voiceLevelFor(spec.deviceId) === null;
     const capture: MicCapture = new MicCapture({
@@ -640,23 +710,28 @@ async function startCaptures(): Promise<void> {
       sensitivity: settings.micSensitivity,
       voiceDb: voiceLevelFor(spec.deviceId),
       onVoiceLevel: (db) => {
-        rememberVoiceLevel(spec.deviceId, db);
+        rememberVoiceLevel(key, db);
         if (voiceLearning?.capture === capture && !capture.isHolding()) endVoiceLearning('learned');
       },
       holdUntilVoice: hold,
-      // Live 모드면 말하는 동안 소리를 바로 보낸다 (설정을 수업 중에 바꿔도 따라간다)
+      onLost: () => void micLost(),
+      // Live 모드면 말하는 동안 소리를 바로 보낸다. 말하는 도중에 켜면 다음 말부터 (앞부분이 빠진 자막이 나오지 않게)
       stream: {
         audio: (utterance, pcm) => {
-          if (settings.liveMode) api.sendAudio(spec.channel, utterance, pcm);
+          if (utterance !== streamed) {
+            streamed = utterance;
+            streamLive = settings.liveMode;
+          }
+          if (streamLive && settings.liveMode) api.sendAudio(spec.channel, utterance, pcm);
         },
         end: (utterance, kept) => {
-          if (settings.liveMode) api.endAudio(spec.channel, utterance, kept);
+          if (utterance === streamed && streamLive && settings.liveMode) api.endAudio(spec.channel, utterance, kept);
         },
       },
     });
     capture.setTuning(settings.latencyMode, pressure);
-    await capture.start();
-    captures.push(capture);
+    captures.push(capture); // 여는 도중에 멈춰도 닫을 수 있게 먼저 넣는다
+    if (!(await capture.start())) return;
     if (hold && capture.isHolding()) voiceLearning = { capture, heldFrames: 0, hinted: false };
     if (capture.fallback) {
       note('warn', '말소리 판별 모델을 불러오지 못해 간단한 방식으로 말소리를 구분합니다. 잡음이 자막으로 나올 수 있어요. 프로그램을 다시 설치해 주세요.');
@@ -672,38 +747,77 @@ async function stopCaptures(): Promise<void> {
   await Promise.all(current.map((c) => c.stop()));
 }
 
-async function restartCaptures(): Promise<void> {
-  await stopCaptures();
+async function restartCaptures(message: string): Promise<void> {
   try {
-    await startCaptures();
-    renderListening();
-    note('info', '마이크 설정을 바꿔 다시 연결했습니다.');
+    await inTurn(async () => {
+      if (phase !== 'on') return;
+      await stopCaptures();
+      await startCaptures();
+      renderListening();
+      note('info', message);
+    });
   } catch (error) {
-    await stop(`마이크를 열지 못했습니다: ${String(error)}`);
+    await stop(`마이크를 열지 못해 듣기를 멈췄습니다. 마이크 연결을 확인하고 다시 시작해 주세요. (${String(error)})`);
   }
 }
 
+/** 수업 중에 마이크가 빠짐: 남은 마이크로 이어 간다 */
+async function micLost(): Promise<void> {
+  if (phase !== 'on') return;
+  note('warn', '마이크 연결이 끊겼습니다. 남은 마이크로 이어서 듣습니다.');
+  await new Promise((done) => setTimeout(done, 500)); // Windows 가 장치 목록을 고칠 시간
+  await restartCaptures('마이크를 다시 연결했습니다.');
+}
+
+/** 마이크를 꽂거나 뺌: 목록을 고치고, 빠졌던 마이크가 돌아왔으면 그 마이크로 돌아간다 */
+const devicesChanged = debounce(() => {
+  void (async () => {
+    const mics = await renderMics();
+    renderQuick();
+    const back = (wanted: string, using: string) => wanted !== '' && wanted !== using && mics.some((m) => m.deviceId === wanted);
+    if (phase === 'on' && (back(settings.teacherMicId, usingTeacherMic) || (usingStudentMic === '' && back(settings.studentMicId, usingStudentMic)))) {
+      await restartCaptures('설정한 마이크가 다시 연결돼 그 마이크로 듣습니다.');
+    }
+  })();
+}, 1_000);
+
 async function start(): Promise<void> {
-  await stopMicTest();
-  await stopWizMic();
-  const result = await api.startSession();
-  if (!result.ok) {
-    note('error', result.message);
-    if (result.message.includes('Gemini API 키')) openWizard(1);
-    else if (result.message.includes('키')) showPage('keys');
-    return;
-  }
-  try {
-    await startCaptures();
-  } catch (error) {
-    await stopCaptures();
-    await api.stopSession();
-    note('error', `마이크를 열지 못했습니다. 마이크 연결과 Windows 개인정보 설정(마이크 접근 허용)을 확인하세요. (${String(error)})`);
-    return;
-  }
-  listening = true;
+  if (phase !== 'idle') return;
+  phase = 'starting';
+  startCancelled = false;
   renderListening();
-  note('info', voiceLearning ? '듣기 시작 — 이 마이크로는 처음이라 선생님 목소리부터 익힙니다' : '듣기 시작');
+  try {
+    await stopMicTest();
+    await stopWizMic();
+    const result = await api.startSession();
+    if (!result.ok) {
+      note('error', result.message);
+      if (result.message.includes('Gemini API 키')) openWizard(1);
+      else if (result.message.includes('키')) showPage('keys');
+      return;
+    }
+    try {
+      await inTurn(startCaptures);
+    } catch (error) {
+      await inTurn(stopCaptures);
+      await api.stopSession();
+      note('error', `마이크를 열지 못했습니다. 마이크 연결과 Windows 개인정보 설정(마이크 접근 허용)을 확인하세요. (${String(error)})`);
+      return;
+    }
+    if (startCancelled) {
+      await inTurn(stopCaptures);
+      await api.stopSession();
+      note('info', '듣기 멈춤');
+      return;
+    }
+    listening = true;
+    phase = 'on';
+    note('info', voiceLearning ? '듣기 시작. 이 마이크로는 처음이라 선생님 목소리부터 익힙니다' : '듣기 시작');
+    if (!settings.consentAcknowledged) note('warn', '학생·보호자 동의 안내를 아직 확인하지 않았어요. 사용 방법의 개인정보 항목을 읽어 주세요.');
+  } finally {
+    if (phase === 'starting') phase = 'idle';
+    renderListening();
+  }
 }
 
 /** 목소리 익히기를 마친다: learned(한 문장 듣고 익힘) 또는 skipped(선생님이 바로 시작을 누름) */
@@ -716,24 +830,36 @@ function endVoiceLearning(how: 'learned' | 'skipped'): void {
     note('warn', '목소리를 익히지 않고 시작합니다. 익히기 전에는 멀리서 떠드는 소리가 자막으로 나올 수 있어요.');
   } else {
     voiceLearnedAt = performance.now();
-    note('info', '선생님 목소리를 익혔어요 — 이제부터 자막을 띄웁니다');
+    note('info', '선생님 목소리를 익혔어요. 이제부터 자막을 띄웁니다');
   }
   renderListening();
 }
 
 async function stop(reason?: string): Promise<void> {
-  await stopCaptures(); // 남은 말을 먼저 보내고
-  saveVoiceLevels();
-  voiceLearnedAt = -Infinity;
-  await api.stopSession();
-  listening = false;
-  renderListening();
+  if (phase === 'starting') startCancelled = true;
+  if (phase !== 'on') return;
+  phase = 'stopping';
+  try {
+    await inTurn(stopCaptures); // 남은 말을 먼저 보내고
+    saveVoiceLevels();
+    voiceLearnedAt = -Infinity;
+    await api.stopSession();
+  } finally {
+    listening = false;
+    phase = 'idle';
+    renderListening();
+  }
   note(reason ? 'error' : 'info', reason ?? '듣기 멈춤');
 }
 
+let toggledAt = -Infinity;
+
+/** 시작/끝내기 버튼·단축키. 두 번 누른 것(더블클릭)은 한 번으로 본다 */
 async function toggle(): Promise<void> {
-  if (listening) await stop();
-  else await start();
+  if (performance.now() - toggledAt < 800) return;
+  toggledAt = performance.now();
+  if (phase === 'idle') await start();
+  else await stop();
 }
 
 // ── AI 허브 데이터 ─────────────────────────────────────────────
@@ -741,6 +867,7 @@ async function toggle(): Promise<void> {
 let hasAihubKey = false;
 let hasGeminiKey = false;
 let aihubSelected: string | null = null;
+let aihubTurn = 0;
 
 function formatBytes(n: number | null): string {
   if (!n) return '';
@@ -784,8 +911,6 @@ function datasetRow(d: AihubDataset): HTMLElement {
   const row = el('button', `ds${d.id === aihubSelected ? ' active' : ''}`);
   row.type = 'button';
   row.dataset.id = d.id;
-  const icon = el('span', 'ds-icon');
-  icon.innerHTML = '<svg viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>';
   const body = el('div', 'ds-body');
   body.append(el('div', 'ds-name', d.name));
   const meta = el('div', 'ds-meta');
@@ -793,7 +918,7 @@ function datasetRow(d: AihubDataset): HTMLElement {
     if (t) meta.append(el('span', '', t));
   }
   body.append(meta);
-  row.append(icon, body);
+  row.append(body);
   row.addEventListener('click', () => void aihubShow(d.id));
   return row;
 }
@@ -809,7 +934,9 @@ async function aihubSearch(keyword: string): Promise<void> {
     return;
   }
   status.textContent = '찾는 중…';
+  const turn = ++aihubTurn;
   const result = await api.aihubSearch(keyword);
+  if (turn !== aihubTurn) return; // 그사이 다른 말로 찾았다
   if (!result.ok) status.textContent = result.message;
   else status.textContent = result.items.length ? `'${keyword}' 검색: ${result.message}` : `'${keyword}' 이(가) 들어간 데이터셋이 없어요. '다국어 통번역' 처럼 여러 언어를 묶은 데이터도 찾아 보세요.`;
   $('aihubResults').replaceChildren(...result.items.map(datasetRow));
@@ -826,7 +953,7 @@ function trimCommonFolder(paths: string[]): string[] {
 function renderAihubFiles(d: AihubDetail): HTMLElement {
   const det = el('details');
   det.open = true;
-  det.append(el('summary', '', `파일 ${d.fileCount}개 · ${formatBytes(d.fileTotalBytes) || '크기 정보 없음'}`));
+  det.append(el('summary', '', `파일 ${d.fileCount}개 (${formatBytes(d.fileTotalBytes) || '크기 정보 없음'})`));
   if (d.fileCount === 0) {
     det.append(el('p', 'hint', 'API 로 받을 수 있는 파일 정보가 없어요. AI 허브 페이지에서 확인해 주세요.'));
     return det;
@@ -855,7 +982,7 @@ function renderAihubDetail(d: AihubDetail): void {
   }
   if (d.intro) box.append(el('p', 'intro', d.intro));
   const actions = el('div', 'btn-row');
-  const open = el('button', 'btn primary', 'AI 허브에서 열기·이용 신청 ↗');
+  const open = el('button', 'btn primary', 'AI 허브에서 열기·이용 신청');
   open.type = 'button';
   open.addEventListener('click', () => void api.openExternal(d.url));
   actions.append(open);
@@ -881,6 +1008,7 @@ async function aihubShow(id: string): Promise<void> {
   document.querySelector('.aihub-grid')?.classList.add('with-detail');
   box.replaceChildren(el('p', 'hint', '불러오는 중…'));
   const result = await api.aihubDetail(id);
+  if (aihubSelected !== id) return; // 그사이 다른 데이터를 골랐다
   if (!result.ok || !result.detail) {
     box.replaceChildren(el('p', 'notice warn', result.message || '불러오지 못했습니다.'));
     return;
@@ -933,7 +1061,7 @@ async function refreshKeys(): Promise<void> {
   const status = await api.getKeyStatus();
   for (const p of ['gemini', 'claude', 'aihub'] as const) {
     const badge = $(`${p}Masked`);
-    badge.textContent = status[p] ? `저장됨 · ${status[p]}` : '없음';
+    badge.textContent = status[p] ? `저장됨 ${status[p]}` : '없음';
     badge.classList.toggle('ok', Boolean(status[p]));
   }
   hasGeminiKey = Boolean(status.gemini);
@@ -941,7 +1069,7 @@ async function refreshKeys(): Promise<void> {
   hasAihubKey = Boolean(status.aihub);
   $('keyDot').classList.toggle('hidden', Boolean(status.gemini));
   if (settings) {
-    renderReady();
+    renderGuideDone();
     renderListening();
   }
 }
@@ -992,8 +1120,11 @@ let wizCapture: MicCapture | null = null;
 let wizView: LevelView | null = null;
 
 function openWizard(step = 0): void {
+  if (!settings.consentAcknowledged) step = 0; // 동의 안내를 아직 확인하지 않았으면 처음부터
+  void stopMicTest();
   wizKeyOk = hasGeminiKey;
   $('wizard').classList.remove('hidden');
+  syncModal();
   $<HTMLInputElement>('wizConsent').checked = settings.consentAcknowledged;
   wizGo(step);
 }
@@ -1001,6 +1132,7 @@ function openWizard(step = 0): void {
 async function closeWizard(done: boolean): Promise<void> {
   await stopWizMic();
   $('wizard').classList.add('hidden');
+  syncModal();
   if (done || !settings.onboarded) await save({ onboarded: true });
 }
 
@@ -1042,47 +1174,51 @@ function wizGo(step: number): void {
 function renderWizLangs(): void {
   $('wizLangs').replaceChildren(
     ...STUDENT_LANGUAGES.map((l) =>
-      chip(l.ko, l.native, settings.studentLanguages.includes(l.code), (on) => {
-        const next = on ? [...settings.studentLanguages, l.code] : settings.studentLanguages.filter((c) => c !== l.code);
-        if (next.length === 0) return renderWizLangs();
-        const overlay = on && settings.overlayLanguages.length < 3 ? [...settings.overlayLanguages, l.code] : settings.overlayLanguages.filter((c) => next.includes(c));
-        void save({ studentLanguages: next, overlayLanguages: overlay }).then(wizRender);
+      languageChip(l, () => {
+        renderWizLangs();
+        wizRender();
       }),
     ),
   );
+  $('wizLangLimit').textContent = languageLimitNote();
 }
 
 async function startWizMic(): Promise<void> {
   await stopWizMic();
+  await renderMics(); // 앱을 켠 뒤에 꽂은 마이크도 보이게
+  if (wizStep !== 3 || $('wizard').classList.contains('hidden')) return;
   const select = $<HTMLSelectElement>('wizMic');
   select.replaceChildren(...[...$<HTMLSelectElement>('teacherMic').options].map((o) => o.cloneNode(true) as HTMLOptionElement));
   select.value = settings.teacherMicId;
   setRadio('wizMicMode', settings.teacherMicMode);
-  if (listening) {
+  if (phase !== 'idle') {
     $('wizMicNote').textContent = '수업 중에는 마이크 시험을 건너뜁니다.';
     return;
   }
   let heard = false;
   const deviceId = settings.teacherMicId;
-  wizCapture = new MicCapture({
+  const key = micKey(deviceId);
+  const capture = new MicCapture({
     deviceId,
     onSegment: () => undefined, // 시험 중에는 아무것도 보내지 않는다
     onLevel: (db, speaking, gate) => {
       if (wizView) pushLevel(wizView, db, speaking, gate);
       if (speaking && !heard) {
         heard = true;
-        $('wizMicNote').textContent = '잘 들려요 ✓ 초록 막대가 선 위로 올라오면 자막으로 보내는 말소리예요.';
+        $('wizMicNote').textContent = '잘 들려요 ✓ 초록 막대는 말소리로 알아들은 부분이에요. 선 위로 넉넉히 올라오면 좋아요.';
       }
     },
     sensitivity: settings.micSensitivity,
     // 처음부터 다시 배운다: 이번에 말한 목소리 크기를 이 마이크의 기준으로 기억한다
-    onVoiceLevel: (db) => rememberVoiceLevel(deviceId, db),
+    onVoiceLevel: (db) => rememberVoiceLevel(key, db),
     calibrating: true,
   });
+  await stopWizMic(); // 거의 동시에 두 번 불렸으면 앞의 것을 닫는다
+  wizCapture = capture;
   try {
-    await wizCapture.start();
-    $('wizMicNote').textContent = '';
+    if (await capture.start()) $('wizMicNote').textContent = '';
   } catch (error) {
+    if (wizCapture !== capture) return;
     wizCapture = null;
     $('wizMicNote').textContent = `마이크를 열지 못했어요. 연결과 Windows 마이크 권한을 확인해 주세요. (${String(error)})`;
   }
@@ -1115,10 +1251,11 @@ function bindWizard(): void {
   $('wizKeySave').addEventListener('click', async () => {
     const input = $<HTMLInputElement>('wizKey');
     const r = $('wizKeyResult');
+    const entered = input.value.trim() !== '';
     r.className = 'result';
-    r.textContent = '저장하고 연결을 확인하는 중…';
+    r.textContent = entered ? '저장하고 연결을 확인하는 중…' : '연결을 확인하는 중…';
     try {
-      await api.saveKey('gemini', input.value);
+      if (entered || !hasGeminiKey) await api.saveKey('gemini', input.value); // 비워 두면 저장된 키를 확인한다
       input.value = '';
       const result = await api.testKey('gemini');
       wizKeyOk = result.ok;
@@ -1127,7 +1264,7 @@ function bindWizard(): void {
       await refreshKeys();
       if (result.ok) renderQuota(await api.getQuota());
     } catch (error) {
-      wizKeyOk = false;
+      wizKeyOk = hasGeminiKey; // 새로 넣은 키가 잘못돼도 저장된 키는 그대로다
       r.className = 'result err';
       r.textContent = cleanError(error);
     }
@@ -1138,9 +1275,32 @@ function bindWizard(): void {
   });
   document.querySelectorAll<HTMLInputElement>('input[name="wizMicMode"]').forEach((r) =>
     r.addEventListener('change', () => void save({ teacherMicMode: r.value as Settings['teacherMicMode'] })));
+}
+
+// ── 처음 안내 (사용 방법을 한 장씩) ────────────────────────────
+
+let tour: GuideTour | null = null;
+
+function openTour(): void {
+  tour?.open(!settings.onboarded);
+  syncModal();
+}
+
+/** 안내를 닫으면 본 것으로 기억하고, 처음 쓰는 사람은 이어서 처음 설정을 한다 */
+function tourClosed(): void {
+  syncModal();
+  if (!settings.guideSeen) void save({ guideSeen: true });
+  if (!settings.onboarded) openWizard(0);
+}
+
+function bindGuide(): void {
+  renderGuidePage(showPage);
+  tour = new GuideTour(tourClosed, renderGuideDone);
+  $('openTour').addEventListener('click', openTour);
   document.addEventListener('keydown', (e) => {
-    if ($('wizard').classList.contains('hidden')) return;
-    if (e.key === 'Escape') void closeWizard(false);
+    if (e.key !== 'Escape') return;
+    if (tour?.isOpen) tour.close();
+    else if (!$('wizard').classList.contains('hidden')) void closeWizard(false);
   });
 }
 
@@ -1181,14 +1341,15 @@ function bindMicTest(): void {
       $('micTestNote').textContent = micTestResult(voiceDb);
       return;
     }
-    if (listening) {
+    if (phase !== 'idle') {
       $('micTestNote').textContent = '수업 중에는 위쪽 막대로 소리 크기를 볼 수 있어요.';
       return;
     }
     micTestPeak = -90;
     micTestSpeech = 0;
     const deviceId = settings.teacherMicId;
-    micTest = new MicCapture({
+    const key = micKey(deviceId);
+    const capture = new MicCapture({
       deviceId,
       onSegment: () => undefined,
       onLevel: (db, speaking, gate) => {
@@ -1198,15 +1359,17 @@ function bindMicTest(): void {
       },
       sensitivity: settings.micSensitivity,
       // 처음부터 다시 배운다: 이번에 말한 목소리 크기를 이 마이크의 기준으로 기억한다
-      onVoiceLevel: (db) => rememberVoiceLevel(deviceId, db),
+      onVoiceLevel: (db) => rememberVoiceLevel(key, db),
       calibrating: true,
     });
+    micTest = capture;
+    $('micTest').textContent = '시험 끝내기';
+    $('micTestNote').textContent = '마이크를 여는 중…';
     try {
-      await micTest.start();
-      $('micTest').textContent = '시험 끝내기';
-      $('micTestNote').textContent = '평소 수업할 때처럼 한두 문장 말해 보세요. 초록 막대가 선 위로 올라오면 자막으로 보내는 말소리예요.';
+      if (await capture.start()) $('micTestNote').textContent = '평소 수업할 때처럼 한두 문장 말해 보세요. 초록 막대는 말소리로 알아들은 부분이에요. 선 위로 넉넉히 올라오면 좋아요.';
     } catch (error) {
-      micTest = null;
+      if (micTest !== capture) return;
+      await stopMicTest();
       $('micTestNote').textContent = `마이크를 열지 못했어요 (${String(error)})`;
     }
   });
@@ -1222,11 +1385,12 @@ function bind(): void {
   $('startStop').addEventListener('click', () => void toggle());
   $('skipVoiceLearn').addEventListener('click', () => endVoiceLearning('skipped'));
   $('bigStart').addEventListener('click', () => {
-    if (!hasGeminiKey && !listening) openWizard(1);
+    if (!hasGeminiKey && phase === 'idle') openWizard(1);
     else void toggle();
   });
   $('reopenWizard').addEventListener('click', () => openWizard(0));
   bindWizard();
+  bindGuide();
   bindMicTest();
   bindKey('gemini');
   bindKey('claude');
@@ -1264,9 +1428,6 @@ function bind(): void {
   $<HTMLInputElement>('manualModel').addEventListener('change', (e) => void save({ geminiModelMode: (e.target as HTMLInputElement).checked ? 'manual' : 'auto' }));
 
   $<HTMLSelectElement>('teacherMic').addEventListener('change', (e) => void save({ teacherMicId: (e.target as HTMLSelectElement).value }));
-  document.querySelectorAll<HTMLElement>('.nav').forEach((b) => b.addEventListener('click', () => {
-    if (b.dataset.page !== 'mic') void stopMicTest();
-  }));
   $<HTMLSelectElement>('studentMic').addEventListener('change', (e) => void save({ studentMicId: (e.target as HTMLSelectElement).value }));
   $('refreshMics').addEventListener('click', () => void renderMics());
 
@@ -1279,7 +1440,13 @@ function bind(): void {
   text('geminiModel', 'geminiModel');
   text('geminiFallback', 'geminiFallbackModel');
   const num = (id: string, key: keyof Settings) =>
-    $<HTMLInputElement>(id).addEventListener('change', (e) => void save({ [key]: Number((e.target as HTMLInputElement).value) }));
+    $<HTMLInputElement>(id).addEventListener('change', (e) => {
+      const input = e.target as HTMLInputElement;
+      const value = Number(input.value);
+      // 비웠거나 숫자가 아니면 바꾸지 않고, 범위를 벗어나 고쳐 저장했으면 그 값을 보여 준다
+      const done = input.value.trim() !== '' && Number.isFinite(value) ? save({ [key]: value }) : Promise.resolve();
+      void done.then(() => (input.value = String(settings[key])));
+    });
   num('dailyLimit', 'dailyRequestLimit');
   num('rpm', 'requestsPerMinute');
   num('linkPort', 'studentLinkPort');
@@ -1343,30 +1510,37 @@ function bind(): void {
   api.onOverlayVisible(renderOverlayVisible);
   api.onToggleListening(() => void toggle());
   api.onSessionStopped(() => {
-    void stopCaptures().then(() => {
+    // main 이 멈춤 (키 오류 등). 까닭은 상태 메시지로 이미 알렸다
+    if (phase === 'starting') startCancelled = true;
+    if (phase !== 'on') return;
+    phase = 'stopping';
+    void inTurn(stopCaptures).finally(() => {
       listening = false;
+      phase = 'idle';
       renderListening();
     });
   });
-  api.onOverlayMoveMode((on) => note('info', on ? '자막 전체를 끌어 옮기고 가장자리로 크기를 바꾸세요. 다 되면 Ctrl+Alt+M' : '자막 위치를 저장했습니다.'));
+  api.onOverlayMoveMode((on) => note('info', on ? '자막 전체를 끌어 옮기고 가장자리로 크기를 바꾸세요. 다 되면 Ctrl+Alt+M을 누르세요.' : '자막 위치를 저장했습니다.'));
 }
 
 async function init(): Promise<void> {
   settings = await api.getSettings();
   displays = await api.getDisplays();
   hero = makeBars('heroLevel');
+  await refreshKeys(); // 버튼을 누를 수 있게 되기 전에 키가 있는지부터 안다
   bind();
-  await renderMics();
   render();
   showEmptyLog();
-  await refreshKeys();
   renderListening();
+  void renderMics().then(render); // 마이크 이름을 보려고 마이크를 잠깐 열므로 화면은 기다리지 않는다
+  navigator.mediaDevices.addEventListener('devicechange', devicesChanged);
   renderQuota(await api.getQuota());
   renderLink(await api.getStudentLink());
   renderLive(await api.getLiveStatus());
   $('appVersion').textContent = `버전 ${await api.getVersion()}`;
   requestAnimationFrame(meterUpdate);
-  if (!settings.onboarded) openWizard(0);
+  if (!settings.guideSeen) openTour();
+  else if (!settings.onboarded) openWizard(0);
 }
 
 void init();

@@ -216,12 +216,10 @@ export class ModelPool {
     this.update(model, at * 0.9, at);
   }
 
-  /** cause: 'server' 는 서버 오류·무응답·고장 난 답 (모델 탓), 'network' 는 연결 오류 */
-  recordFailure(model: string, cause: 'server' | 'network' = 'server'): void {
-    if (cause === 'server') {
-      const n = Math.min(FAIL_PENALTY_MAX_STREAK + (this.answered.has(model) ? 1 : 0), (this.streaks.get(model)?.n ?? 0) + 1);
-      this.streaks.set(model, { n, at: this.now() });
-    }
+  /** 서버 오류·무응답·고장 난 답 (연결 오류는 모델 탓이 아니라 넣지 않는다) */
+  recordFailure(model: string): void {
+    const streak = Math.min(FAIL_PENALTY_MAX_STREAK + (this.answered.has(model) ? 1 : 0), (this.streaks.get(model)?.n ?? 0) + 1);
+    this.streaks.set(model, { n: streak, at: this.now() });
     const n = (this.failures.get(model) ?? 0) + 1;
     if (n >= FAILURES_BEFORE_COOLDOWN) {
       this.cooldownUntil.set(model, this.now() + COOLDOWN_MS);
@@ -237,6 +235,19 @@ export class ModelPool {
     const prev = this.stats.get(model) ?? { ttftMs: 0, totalMs: 0, samples: 0, updatedAt: this.now() };
     this.stats.set(model, { ...prev, goneAt: this.now() });
     this.store.save(Object.fromEntries(this.stats));
+  }
+
+  /** 키의 모델 목록에 다시 있는 모델은 '없는 모델' 표시를 지운다 (연결 테스트·키 바꾸기) */
+  restore(models: string[]): void {
+    let changed = false;
+    for (const model of models) {
+      if (!this.gone.delete(model)) continue;
+      changed = true;
+      const st = this.stats.get(model);
+      if (st?.samples) delete st.goneAt;
+      else this.stats.delete(model);
+    }
+    if (changed) this.store.save(Object.fromEntries(this.stats));
   }
 
   info(): ModelInfo[] {

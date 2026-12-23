@@ -2,7 +2,7 @@
 import { promises as fs, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_SETTINGS, SETTINGS_VERSION, type Bounds, type OverlayAnchor, type Settings } from '../shared/types';
-import { isKnownLanguage } from '../shared/languages';
+import { MAX_OVERLAY_LANGUAGES, MAX_STUDENT_LANGUAGES, isKnownLanguage } from '../shared/languages';
 
 const MODEL_ID = /^[a-z0-9][a-z0-9.\-]{1,80}$/;
 
@@ -22,6 +22,7 @@ export function sanitizeSettings(input: Partial<Settings>, base: Settings = DEFA
     s.liveModels = input.liveModels.filter((m): m is string => typeof m === 'string' && MODEL_ID.test(m)).slice(0, 100);
   }
   if (typeof input.onboarded === 'boolean') s.onboarded = input.onboarded;
+  if (typeof input.guideSeen === 'boolean') s.guideSeen = input.guideSeen;
   if (typeof input.consentAcknowledged === 'boolean') s.consentAcknowledged = input.consentAcknowledged;
   const gm = str(input.geminiModel)?.trim();
   if (gm && MODEL_ID.test(gm)) s.geminiModel = gm;
@@ -36,10 +37,10 @@ export function sanitizeSettings(input: Partial<Settings>, base: Settings = DEFA
 
   if (Array.isArray(input.studentLanguages)) {
     const langs = [...new Set(input.studentLanguages.filter((l): l is string => typeof l === 'string' && isKnownLanguage(l) && l !== 'ko'))];
-    if (langs.length > 0) s.studentLanguages = langs.slice(0, 10);
+    if (langs.length > 0) s.studentLanguages = langs.slice(0, MAX_STUDENT_LANGUAGES);
   }
   const overlay = Array.isArray(input.overlayLanguages) ? input.overlayLanguages : s.overlayLanguages;
-  s.overlayLanguages = [...new Set(overlay.filter((l): l is string => typeof l === 'string' && s.studentLanguages.includes(l)))].slice(0, 3);
+  s.overlayLanguages = [...new Set(overlay.filter((l): l is string => typeof l === 'string' && s.studentLanguages.includes(l)))].slice(0, MAX_OVERLAY_LANGUAGES);
 
   if (typeof input.showKoreanOnOverlay === 'boolean') s.showKoreanOnOverlay = input.showKoreanOnOverlay;
   const tm = str(input.teacherMicId, 300);

@@ -160,18 +160,16 @@ describe('ModelPool', () => {
     expect(pool.info().map((m) => m.latencyMs)).toEqual([null, null, 5_500]);
   });
 
-  it('이번에 답한 모델은 서버 오류 한 번으로는 미루지 않고 두 번 이어지면 미루며, 연결 오류는 넣지 않고, 답하면 오류 기록을 지운다', () => {
+  it('이번에 답한 모델은 서버 오류 한 번으로는 미루지 않고 두 번 이어지면 미루며, 답하면 오류 기록을 지운다', () => {
     const pool = new ModelPool(quota(), { load: () => null, save: () => undefined });
     pool.setCandidates(['a', 'b'], 'fast');
     pool.recordSuccess('a', 1_000, 1_500);
     pool.recordSuccess('a', 1_000, 1_500);
-    pool.recordFailure('a', 'network');
-    expect(pool.expectedMs('a')).toBe(1_500);
     pool.recordFailure('a');
     expect(pool.expectedMs('a')).toBe(1_500);
-    vi.advanceTimersByTime(31_000); // 두 번 이어진 오류로 30초 쉰 뒤
     expect(pool.pick()).toBe('a');
     pool.recordFailure('a'); // 서버 오류가 두 번 이어짐
+    vi.advanceTimersByTime(31_000); // 30초 쉰 뒤에도
     expect(pool.pick()).toBe('b');
     pool.recordSuccess('a', 1_000, 1_500);
     expect(pool.expectedMs('a')).toBe(1_500);

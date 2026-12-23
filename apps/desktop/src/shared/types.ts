@@ -41,6 +41,8 @@ export interface Settings {
   liveModels: string[];
   /** 처음 설정(키·언어·마이크)을 마쳤는지 */
   onboarded: boolean;
+  /** 처음 실행 때 뜨는 사용 방법 안내를 봤는지 (예전부터 쓰던 사람도 한 번은 본다) */
+  guideSeen: boolean;
   /** 학생·보호자 동의 안내를 확인했는지 */
   consentAcknowledged: boolean;
   geminiModel: string;
@@ -97,6 +99,7 @@ export const DEFAULT_SETTINGS: Settings = {
   liveModel: DEFAULT_LIVE_MODEL,
   liveModels: [],
   onboarded: false,
+  guideSeen: false,
   consentAcknowledged: false,
   geminiModel: 'gemini-3.1-flash-lite',
   geminiModels: [],

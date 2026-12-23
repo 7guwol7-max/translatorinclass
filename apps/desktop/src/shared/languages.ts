@@ -46,6 +46,37 @@ const BY_CODE = new Map(LANGUAGES.map((l) => [l.code, l]));
 /** 학생 언어로 고를 수 있는 언어 (한국어 제외) */
 export const STUDENT_LANGUAGES = LANGUAGES.filter((l) => l.code !== 'ko');
 
+/** 한 번에 번역할 수 있는 학생 언어 수 */
+export const MAX_STUDENT_LANGUAGES = 10;
+/** 자막 창에 함께 보여줄 수 있는 언어 수 */
+export const MAX_OVERLAY_LANGUAGES = 3;
+
+/**
+ * 학생 언어를 하나 고르거나 뺀 결과 (바꿀 수 없으면 null: 마지막 하나를 빼거나 최대 수를 넘김).
+ * 고른 언어는 자막 창에 자리가 있으면 바로 보이고, 자막 창에 나오던 언어를 빼면 그 자리를 아직 안 나오던 언어가 채운다.
+ */
+export function toggleStudentLanguage(
+  current: { studentLanguages: string[]; overlayLanguages: string[] },
+  code: string,
+  on: boolean,
+): { studentLanguages: string[]; overlayLanguages: string[] } | null {
+  const { studentLanguages: student, overlayLanguages: overlay } = current;
+  if (on) {
+    if (student.includes(code)) return { studentLanguages: student, overlayLanguages: overlay };
+    if (student.length >= MAX_STUDENT_LANGUAGES) return null;
+    return {
+      studentLanguages: [...student, code],
+      overlayLanguages: overlay.length < MAX_OVERLAY_LANGUAGES ? [...overlay, code] : overlay,
+    };
+  }
+  const next = student.filter((c) => c !== code);
+  if (next.length === 0) return null;
+  if (!overlay.includes(code)) return { studentLanguages: next, overlayLanguages: overlay };
+  const kept = overlay.filter((c) => c !== code);
+  const fill = next.find((c) => !kept.includes(c));
+  return { studentLanguages: next, overlayLanguages: fill ? [...kept, fill] : kept };
+}
+
 export function languageInfo(code: string): LanguageInfo | undefined {
   return BY_CODE.get(code);
 }

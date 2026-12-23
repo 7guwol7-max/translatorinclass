@@ -100,6 +100,8 @@ interface Utterance {
   /** 받은 구간 중 하나라도 교사 목소리 크기 근처로 들렸는지 (모두 '확실하지 않음'이면 Live 자막을 쓰지 않고 기존 방식으로 확인한다) */
   sure: boolean;
   speechSec: number;
+  /** 이 말을 받던 연결이 도중에 끊겼다: 온 글자가 반쪽일 수 있어 녹음으로 다시 받는다 */
+  broken: boolean;
   /** dropped: 화면이 잡음·떠드는 소리로 보고 버린 말 (자막을 내지 않는다) */
   state: 'open' | 'final' | 'fallback' | 'dropped';
   shownAt: number;
@@ -161,11 +163,15 @@ export class LiveEngine {
     this.publish();
   }
 
-  /** 수업 끝: 남은 자막을 조금 기다렸다가 세션을 닫는다 */
-  stop(): void {
+  /**
+   * 수업 끝: 남은 자막을 조금 기다렸다가 세션을 닫는다.
+   * switched: 수업 중에 Live 만 끔 → 말하는 중이던 말은 거둔다 (곧 기존 방식이 전체를 새 자막으로 낸다)
+   */
+  stop(switched = false): void {
     if (!this.running) return;
     this.running = false;
     for (const ch of this.channels.values()) {
+      if (switched) for (const u of ch.utterances) if (u.state === 'open' && u.endedAt === null) this.handOver(ch, u);
       for (const u of ch.utterances) if (u.state === 'open' && u.endedAt === null) this.end(ch.channel, u.id);
     }
     if (this.stopTimer !== null) this.clearTimer(this.stopTimer);
@@ -299,6 +305,7 @@ export class LiveEngine {
         if (!alive()) return;
         s.state = 'closed';
         s.conn = null;
+        this.markBroken(ch, s);
         if (error) this.connectFailed(ch, s, error);
         else if (s.pending.length > 0 || this.speaking(ch)) this.connect(ch, s); // 말하는 중이면 바로 다시 연다
         this.publish();
@@ -320,7 +327,8 @@ export class LiveEngine {
         const pending = s.pending;
         s.pending = [];
         s.pendingSec = 0;
-        for (const p of pending) this.send(ch, s, p.utterance, p.pcm);
+        // 연결을 기다리다 기존 방식으로 넘긴 말은 보내지 않는다 (늦은 답이 다음 말에 붙는다)
+        for (const p of pending) if (this.find(ch, p.utterance)?.state === 'open') this.send(ch, s, p.utterance, p.pcm);
         this.publish();
       },
       (error: unknown) => {
@@ -381,12 +389,22 @@ export class LiveEngine {
   private giveUp(ch: ChannelState, reason: string): void {
     if (ch.failed) return;
     ch.failed = reason;
-    for (const s of ch.sessions.values()) this.drop(s);
+    for (const s of ch.sessions.values()) {
+      this.markBroken(ch, s);
+      this.drop(s);
+    }
     ch.sessions.clear();
     this.deps.onStatus({ level: 'warn', text: `Live 모드가 안 돼서 이번 수업은 지금까지 쓰던 방식으로 자막을 만듭니다 — ${reason}`, ts: this.now() });
     // 끝난 말은 지금 마무리하고, 말하는 중인 말은 끝날 때 기존 방식으로 넘긴다
     for (const u of ch.utterances) if (u.state === 'open' && u.endedAt !== null) this.check(ch, u);
     this.publish();
+  }
+
+  /** 연결이 끊길 때 이 세션에서 아직 다 받지 못한 말을 표시한다 */
+  private markBroken(ch: ChannelState, s: Session): void {
+    for (const u of ch.utterances) {
+      if (u.state === 'open' && !u.outDone.has(s.target) && this.relevant(ch, u, s.target) !== false) u.broken = true;
+    }
   }
 
   /** 말이 없을 때, 오래됐거나 서버가 끊는다고 한 세션을 새로 연다 */
@@ -441,6 +459,7 @@ export class LiveEngine {
       segments: [],
       sure: false,
       speechSec: 0,
+      broken: false,
       state: 'open',
       shownAt: 0,
       showTimer: null,
@@ -483,8 +502,10 @@ export class LiveEngine {
     const track = kind === 'in' ? s.input : s.output;
     if (track.cur === null) return null;
     const list = ch.utterances;
-    let i = list.findIndex((u) => u.id === track.cur);
-    if (i < 0) return null;
+    if (list.length === 0) return null;
+    // 붙이던 말이 너무 오래돼 목록에서 빠졌으면 남은 것 중 가장 오래된 말부터 찾는다
+    // (교사 말만 이어지면 한국어 세션은 할 말이 없어 첫 말에 머물러 있다가, 학생이 말할 때 글자를 모두 버렸다)
+    let i = Math.max(0, list.findIndex((u) => u.id === track.cur));
     const now = this.now();
     while (i + 1 < list.length) {
       const u = list[i];
@@ -601,6 +622,10 @@ export class LiveEngine {
   /** 끝난 말: 다 받았거나 한동안 조용하면 확정하고, 아무 답이 없으면 기존 방식으로 넘긴다 */
   private check(ch: ChannelState, u: Utterance): void {
     if (u.state !== 'open' || u.endedAt === null) return;
+    if (u.broken && u.segments.length > 0) {
+      this.settle(ch, u);
+      return;
+    }
     const now = this.now();
     const v = this.view(ch, u);
     const hasText = v !== null && (u.transcript.trim() !== '' || Object.keys(v.translations).length > 0);
@@ -609,11 +634,27 @@ export class LiveEngine {
       else this.scheduleCheck(ch, u, u.endedAt + NO_TEXT_MS - now);
       return;
     }
+    // 아직 안 온 언어가 있으면 더 기다려 본다. 끝내 안 오면 settle 이 기존 방식으로 넘긴다
+    if (!ch.failed && Object.keys(v.translations).length > 0 && !this.complete(v) && now - u.endedAt < NO_TEXT_MS) {
+      this.scheduleCheck(ch, u, u.endedAt + NO_TEXT_MS - now);
+      return;
+    }
     const last = Math.max(u.inAt, ...v.needed.map((t) => u.outAt[t] ?? 0));
     const quietFor = now - Math.max(last, u.endedAt);
     const allDone = u.inDone && v.needed.every((t) => u.outDone.has(t));
     if (ch.failed || allDone || quietFor >= SETTLE_MS) this.settle(ch, u);
     else this.scheduleCheck(ch, u, SETTLE_MS - quietFor);
+  }
+
+  /** 말하는 도중에 Live 를 끔: 이미 받은 구간은 같은 자리에 기존 방식으로 받고, 없으면 거둔다 */
+  private handOver(ch: ChannelState, u: Utterance): void {
+    u.endedAt = this.now();
+    if (u.segments.length > 0) {
+      u.broken = true;
+      this.settle(ch, u);
+    } else {
+      this.discard(ch, u);
+    }
   }
 
   /** 화면이 버린 말: 받는 중 띄운 자막이 있으면 지운다 */
@@ -658,15 +699,21 @@ export class LiveEngine {
     u.showTimer = null;
   }
 
-  /** 자막을 확정한다. 받은 것이 없거나 번역이 하나도 없으면 기존 방식으로 넘긴다 */
+  /** 필요한 언어 번역이 하나씩은 다 왔는지 */
+  private complete(v: View): boolean {
+    return v.needed.every((t) => Boolean(v.translations[t]));
+  }
+
+  /** 자막을 확정한다. 받은 것이 없거나 번역이 빠진 언어가 있으면 기존 방식으로 넘긴다 */
   private settle(ch: ChannelState, u: Utterance): void {
     if (u.checkTimer !== null) this.clearTimer(u.checkTimer);
     if (u.showTimer !== null) this.clearTimer(u.showTimer);
     u.checkTimer = null;
     u.showTimer = null;
     const v = this.view(ch, u);
-    const translated = v !== null && (v.needed.length === 0 || Object.keys(v.translations).length > 0);
-    if (v && translated && (u.transcript.trim() || Object.keys(v.translations).length > 0)) {
+    const translated = v !== null && Object.keys(v.translations).length > 0;
+    // 빠진 언어가 있거나 도중에 끊겼어도 다시 받을 소리가 없으면 받은 것까지만 쓴다
+    if (v && !(u.broken && u.segments.length > 0) && (this.complete(v) ? u.transcript.trim() !== '' || translated : translated && u.segments.length === 0)) {
       u.state = 'final';
       u.segments = [];
       this.emit(ch, u, true);
@@ -678,7 +725,9 @@ export class LiveEngine {
     u.state = 'fallback';
     const sec = u.segments.reduce((n, p) => n + durationSec(p), 0);
     if (u.segments.length > 0) {
-      this.deps.fallback(ch.channel, concatWithGap(u.segments, 0), { ...u.slot, endedAt: u.endedAt ?? this.now() });
+      this.deps.fallback(ch.channel, concatWithGap(u.segments, 0), { ...u.slot, endedAt: u.endedAt ?? this.now() }, { speechSec: u.speechSec });
+    } else if (u.shownAt > 0) {
+      this.retract(ch, u); // 다시 받을 소리가 없으면 번역 없는 자막을 남기지 않는다
     }
     u.segments = [];
     if (!ch.failed && this.running && sec >= MISS_MIN_SEC && ++ch.misses >= MAX_MISSES) {

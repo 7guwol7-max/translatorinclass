@@ -131,9 +131,38 @@ export const VOICE_RANGE_DB: Record<MicSensitivity, number> = { low: 10, normal:
 /** 목소리 크기는 한 사람이 또렷하게 말한 구간(말소리 0.6초 이상, 크기 폭 18dB 이상)으로만 배운다 */
 const LEARN_MIN_SPEECH_SEC = 0.6;
 const LEARN_MIN_RANGE_DB = 18;
-/** 더 큰 목소리는 빨리 따라가고(교사), 작은 목소리 쪽으로는 천천히 내려간다 */
+/** 처음 몇 문장은 더 큰 목소리를 빨리 따라가고(교사), 작은 목소리 쪽으로는 천천히 내려간다 */
 const VOICE_RISE = 0.5;
 const VOICE_FALL = 0.1;
+/**
+ * 이만큼 배운 뒤에는(지난 수업에서 배운 크기로 시작한 때도) 큰 목소리도 천천히 따라간다.
+ * 빨리 따라가면 "조용히 하세요!"처럼 서너 문장 크게 말한 뒤 평소 목소리가 '멀리서 떠드는 소리'로 걸러져 자막이 끊겼다.
+ */
+const VOICE_SETTLED = 4;
+const VOICE_RISE_SETTLED = 0.12;
+/**
+ * 배운 크기가 실제 목소리보다 높게 어긋나면(마이크를 멀리 옮김, 학생이 마이크에 대고 크게 말함) 교사 말이 모두 걸러진다.
+ * 가까이에서 또렷하게 한 말(처음 목소리를 익힐 때와 같은 조건)이 RELEARN_WINDOW_MS 안에 비슷한 크기로 RELEARN_COUNT 번 들렸고,
+ * 그동안 배운 크기의 목소리가 한 번도 없었으면 그 크기로 다시 맞춘다.
+ */
+const RELEARN_COUNT = 4;
+const RELEARN_WINDOW_MS = 60_000;
+/**
+ * 이번 수업에서 배운 크기의 목소리를 이만큼 넘게 들었으면 그 크기가 맞는 것이다. 그 뒤에 거듭 들리는 작은 말은
+ * 학생이 말하거나 교사가 멀리 간 것일 때가 많아, 훨씬 오래 이어질 때만 다시 맞춘다.
+ */
+const RELEARN_TRUSTED_AFTER = 5;
+const RELEARN_COUNT_TRUSTED = 10;
+const RELEARN_WINDOW_TRUSTED_MS = 120_000;
+/**
+ * 다시 맞춘 크기는 이만큼 확인될 때까지 '확인 중'이다: 가까이에서 또렷하게 들린 말만 교사 말로 보고(나머지는 doubtful),
+ * 저장하지도 Live 로 흘려 보내지도 않는다. 떠드는 소리에 잘못 맞췄을 때 잡담이 그대로 자막이 되지 않게 한다.
+ */
+const RELEARN_CONFIRM = 8;
+const RELEARN_SPREAD_DB = 8;
+/** 다시 맞출 때 말을 나누는 쉼(약 0.4초)과 한 번에 보는 최대 길이(약 5초) */
+const RELEARN_GAP_FRAMES = 12;
+const RELEARN_MAX_FRAMES = 156;
 /** 한 번에 이만큼(dB)까지만 올린다 (갑자기 크게 소리친 한 번에 기준이 확 올라가지 않게) */
 const VOICE_MAX_STEP_DB = 6;
 /**
@@ -163,6 +192,12 @@ const SOFT_CUT_WINDOW_SEC = 1.5;
 const SOFT_CUT_FRAMES = 3;
 /** 쉼 없이 최대 길이에 닿으면 마지막 약 0.5초 중 가장 조용한 곳에서 자른다 */
 const HARD_CUT_SEARCH_FRAMES = 15;
+/**
+ * 길어서 자른 바로 뒤(약 0.4초 안)에 이어진 말은 문장 끝 조각이다. 짧아도 보낸다: 한국어는 뜻을 가르는 말("…하지 마세요")이 맨 끝에 온다.
+ * 문턱도 자르기 전 것을 넘지 않게 한다 (방금 한 교사 말이 주변 소리로 세어져 문턱이 올라가 있다).
+ */
+const AFTER_CUT_FRAMES = 12;
+const AFTER_CUT_MIN_SPEECH_SEC = 0.16;
 /** 흘려 보낼 때 묶는 칸 수 (약 0.1초) */
 const STREAM_FRAMES = 3;
 const STEADY_NOISE_STD_DB = 2.5;
@@ -242,6 +277,20 @@ export class Segmenter {
   private noiseDb = -70;
   private framesSeen = 0;
   private voiceDb: number | null = null;
+  /** 목소리를 배운 횟수 (VOICE_SETTLED 부터는 천천히 따라간다) */
+  private voiceCount = 0;
+  /** 배운 크기보다 한참 작은 말소리: 가까이에서 한 말이면 크기를 적어 둔다 (기준이 어긋났는지 보려고) */
+  private lowFrames: Frame[] = [];
+  private lowGap = 0;
+  /** 이번에 교사 목소리 크기로 들린 구간 수 (다시 맞추면 0 부터) */
+  private sureCount = 0;
+  /** 어긋난 크기를 다시 맞춘 뒤 확인하는 중 */
+  private confirming = false;
+  private lowCloseLevels: { frame: number; level: number }[] = [];
+  /** 길어서 자른 곳과 그때의 문턱 */
+  private lengthCut: { frame: number; gate: number } | null = null;
+  /** 이번 구간이 길어서 자른 바로 뒤에 이어진 말인지 */
+  private segAfterCut = false;
   /** 최근 소리 크기들 (주변 소리 크기를 재는 데 씀) */
   private recentDbs: number[] = [];
   private preRoll: Frame[] = [];
@@ -286,7 +335,10 @@ export class Segmenter {
     this.params = opts.params;
     this.sensitivity = opts.sensitivity ?? 'normal';
     const stored = opts.voiceDb;
-    if (typeof stored === 'number' && Number.isFinite(stored)) this.voiceDb = Math.max(-80, Math.min(0, stored));
+    if (typeof stored === 'number' && Number.isFinite(stored)) {
+      this.voiceDb = Math.max(-80, Math.min(0, stored));
+      this.voiceCount = VOICE_SETTLED;
+    }
     this.holding = opts.holdUntilVoice === true && this.voiceDb === null;
   }
 
@@ -354,9 +406,10 @@ export class Segmenter {
     if (p < NOISE_P) this.updateNoise(db);
     this.recentDbs.push(db);
     if (this.recentDbs.length > AMBIENT_FRAMES) this.recentDbs.shift();
+    this.watchLowVoice(frame);
 
     if (!this.active) {
-      const gate = this.gateDb();
+      const gate = this.afterCut(this.framesSeen) ? Math.min(this.gateDb(), this.lengthCut!.gate) : this.gateDb();
       this.opts.onLevel?.(db, false, gate);
       const hit = p >= ONSET_P && db >= gate;
       if (!hit && this.onset.length === 0) {
@@ -403,18 +456,24 @@ export class Segmenter {
       this.finish(false);
     } else if (nearMax && this.softQuiet >= SOFT_CUT_FRAMES && voicedSec >= pr.minSegmentSec) {
       // 길어지기 전에 숨 쉬는 곳에서 자른다 (단어 중간에서 강제로 자르는 일을 줄인다)
+      this.lengthCut = { frame: this.framesSeen, gate: this.segGate };
       this.finish(false);
     } else if (totalSec >= pr.maxSegmentSec) {
       const stillSpeaking = this.trailingSilence === 0;
       // 말하는 중에 잘라야 하면 마지막 0.5초 중 가장 조용한 곳(음절 사이)에서 자르고, 뒷부분은 다음 구간 앞에 붙인다
       const carry = stillSpeaking ? this.takeAfterQuietest() : [];
       const gate = this.segGate;
+      this.lengthCut = { frame: this.framesSeen, gate };
       this.finish(false, stillSpeaking);
       if (stillSpeaking) {
         this.begin(gate, true); // 말이 계속되면 바로 다음 구간 시작 (같은 말 덩이, 소리는 이미 보냄)
         this.frames.push(...carry);
       }
     }
+  }
+
+  private afterCut(frame: number): boolean {
+    return this.lengthCut !== null && frame - this.lengthCut.frame <= AFTER_CUT_FRAMES;
   }
 
   /** 최근 3칸(약 0.1초)이 모두 말소리면 그 평균 크기로 이번 구간의 가장 큰 소리를 올린다 */
@@ -483,6 +542,7 @@ export class Segmenter {
       this.opts.onOnset?.();
     }
     this.segStartFrame = continued ? this.framesSeen : this.framesSeen - this.onset.length;
+    this.segAfterCut = continued || this.afterCut(this.segStartFrame);
     this.segBgSkip = continued ? 0 : this.preRoll.length;
     if (!continued) {
       const loud = this.loudBackgroundShare(gate);
@@ -523,6 +583,12 @@ export class Segmenter {
     // 교사 목소리 크기로 들린 구간(또는 지금 목소리를 익힌 구간)이 끝난 때를 기억한다
     if (segment && (!segment.doubtful || (voiceBefore === null && this.voiceDb !== null))) {
       this.lastSureFrame = this.framesSeen - Math.round(endedAgoMs / FRAME_MS);
+      this.lowCloseLevels = [];
+      this.sureCount++;
+      if (this.confirming && this.sureCount >= RELEARN_CONFIRM) {
+        this.confirming = false;
+        if (this.voiceDb !== null) this.opts.onVoiceLevel?.(this.voiceDb);
+      }
     }
     if (segment && wasHolding && this.holding) {
       // 기다리는 중: 보내지 않고 잠깐 둔다
@@ -541,15 +607,18 @@ export class Segmenter {
   private keepSegment(frames: Frame[], gate: number, force: boolean): { pcm: Float32Array; speechSec: number; doubtful: boolean; level: number } | null {
     const speechDbs = frames.filter((f) => f.p >= ONSET_P && f.db >= gate).map((f) => f.db);
     const speechSec = (speechDbs.length * FRAME_MS) / 1000;
-    if (speechSec < this.params.minSpeechSec && !(force && speechSec >= 0.25)) return null;
     const level = percentile(speechDbs, 0.9);
+    // 길어서 자른 뒤의 끝 조각은 짧아도 받되, 교사 목소리 크기일 때만 (뒤에서 난 짧은 소리는 아니다)
+    const tail = this.segAfterCut && this.voiceDb !== null && level >= this.voiceDb - DOUBT_BELOW_VOICE_DB;
+    if (speechSec < (tail ? AFTER_CUT_MIN_SPEECH_SEC : this.params.minSpeechSec) && !(force && speechSec >= 0.25)) return null;
     if (level < gate) return null;
     const dbs = frames.map((f) => f.db);
     if (stdDev(dbs) < STEADY_NOISE_STD_DB) return null;
     const range = percentile(dbs, 0.9) - percentile(dbs, 0.1);
     if (range < BABBLE_RANGE_DB && (this.voiceDb === null || level < this.voiceDb - BABBLE_BELOW_VOICE_DB)) return null;
     // 배우기 전의 목소리 크기로 판단한다 (이 구간으로 처음 배우는 경우도 확실하지 않음)
-    const doubtful = this.voiceDb === null || level < this.voiceDb - DOUBT_BELOW_VOICE_DB;
+    const doubtful =
+      this.voiceDb === null || level < this.voiceDb - DOUBT_BELOW_VOICE_DB || (this.confirming && !this.looksClose(frames, level, speechSec));
     // 목소리는 교사 목소리 크기 근처의 또렷한 말로만 배운다: 한참 작은 소리(멀리서 떠드는 소리)로 배우면 기준이 내려가 잡담을 더 받게 된다
     const clearSpeech = speechSec >= LEARN_MIN_SPEECH_SEC && range >= LEARN_MIN_RANGE_DB;
     if (this.voiceDb !== null ? clearSpeech && !doubtful : this.opts.calibrating === true ? clearSpeech : this.looksClose(frames, level, speechSec)) {
@@ -586,7 +655,7 @@ export class Segmenter {
    * (흘려 보내면 Live 가 말하는 도중에 자막을 띄워 버린다)
    */
   private shouldStream(): boolean {
-    if (!this.opts.stream || this.holding || this.voiceDb === null) return false;
+    if (!this.opts.stream || this.holding || this.voiceDb === null || this.confirming) return false;
     const start = this.onset.filter((f) => f.p >= ONSET_P).map((f) => f.db);
     return start.length > 0 && Math.max(...start) >= this.voiceDb - DOUBT_BELOW_VOICE_DB;
   }
@@ -601,10 +670,47 @@ export class Segmenter {
   /** 받아들인 구간의 목소리 크기(크게 말한 부분)로 교사 목소리 크기를 배운다 */
   private learnVoice(level: number): void {
     const prev = this.voiceDb;
-    const next = prev === null ? level : prev + Math.min(VOICE_MAX_STEP_DB, (level - prev) * (level > prev ? VOICE_RISE : VOICE_FALL));
+    const next = prev === null ? level : prev + Math.min(VOICE_MAX_STEP_DB, (level - prev) * (level < prev ? VOICE_FALL : this.voiceCount < VOICE_SETTLED ? VOICE_RISE : VOICE_RISE_SETTLED));
     this.voiceDb = Math.round(next * 10) / 10;
+    this.voiceCount++;
     this.holding = false; // 목소리를 익혔으니 기다림 끝
-    if (prev === null || Math.abs(this.voiceDb - prev) >= 0.3) this.opts.onVoiceLevel?.(this.voiceDb);
+    if (!this.confirming && (prev === null || Math.abs(this.voiceDb - prev) >= 0.3)) this.opts.onVoiceLevel?.(this.voiceDb);
+  }
+
+  /**
+   * 배운 크기보다 한참 작아 버려지는 말소리를 따로 살핀다 (말 시작 문턱 아래 소리도 본다).
+   * 가까이에서 또렷하게 한 말이 비슷한 크기로 거듭 들리면 배운 크기가 어긋난 것이라 그 크기로 다시 맞춘다.
+   */
+  private watchLowVoice(frame: Frame): void {
+    if (this.voiceDb === null) return;
+    const floor = Math.max(this.noiseDb + NOISE_MARGIN_DB, ABS_MIN_GATE_DB, this.ambientDb() + AMBIENT_MARGIN_DB);
+    if (frame.p >= ONSET_P && frame.db >= floor) {
+      this.lowFrames.push(frame);
+      this.lowGap = 0;
+    } else if (this.lowFrames.length > 0) {
+      this.lowGap++;
+    }
+    if (this.lowFrames.length === 0 || (this.lowGap < RELEARN_GAP_FRAMES && this.lowFrames.length < RELEARN_MAX_FRAMES)) return;
+    const frames = this.lowFrames;
+    this.lowFrames = [];
+    this.lowGap = 0;
+    const level = percentile(frames.map((f) => f.db), 0.9);
+    // '작은 목소리도' 감도에서는 문턱을 넘는 작은 말도 이미 보내므로, 문턱에도 못 미치는 말만 본다
+    const lostBelow = this.voiceDb - (this.sensitivity === 'high' ? VOICE_RANGE_DB.high : DOUBT_BELOW_VOICE_DB);
+    if (level >= lostBelow || !this.looksClose(frames, level, (frames.length * FRAME_MS) / 1000)) return;
+    this.lowCloseLevels.push({ frame: this.framesSeen, level });
+    const trusted = this.sureCount > RELEARN_TRUSTED_AFTER;
+    const count = trusted ? RELEARN_COUNT_TRUSTED : RELEARN_COUNT;
+    const windowMs = trusted ? RELEARN_WINDOW_TRUSTED_MS : RELEARN_WINDOW_MS;
+    this.lowCloseLevels = this.lowCloseLevels.filter((l) => (this.framesSeen - l.frame) * FRAME_MS <= windowMs);
+    const recent = this.lowCloseLevels.slice(-count).map((l) => l.level);
+    if (recent.length < count || Math.max(...recent) - Math.min(...recent) > RELEARN_SPREAD_DB) return;
+    this.lowCloseLevels = [];
+    this.voiceDb = Math.round(percentile(recent, 0.5) * 10) / 10;
+    this.sureCount = 0;
+    this.confirming = true;
+    this.voiceCount = 1; // 다시 맞춘 크기는 처음처럼 빨리 따라간다
+    this.lastSureFrame = this.framesSeen;
   }
 
   private streamPush(frames: Frame[]): void {

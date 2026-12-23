@@ -3,18 +3,19 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>수업 자막 · Class captions</title>
+  <title>수업 자막 Class captions</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="student.css">
 </head>
 <body>
   <header class="bar">
-    <div class="brand"><span class="logo" aria-hidden="true">CC</span><b>수업 자막</b><span id="conn" class="conn" title="connection"><i></i><span id="connText">연결 중…</span></span></div>
+    <div class="brand">
+      <span class="logo" aria-hidden="true"><svg viewBox="0 0 32 32"><path class="l1" d="M8 9.5h11"/><path class="l2" d="M8 16.5h16"/><path class="l3" d="M8 23.5h9"/></svg></span>
+      <b>수업 자막</b>
+      <span id="conn" class="conn"><i></i><span id="connText">연결 중</span></span>
+    </div>
     <div class="tools">
-      <label class="lang">
-        <span aria-hidden="true">🌐</span>
-        <select id="language" aria-label="Language / 언어"></select>
-      </label>
+      <select id="language" aria-label="Language / 언어"></select>
       <div class="size">
         <button id="smaller" type="button" aria-label="Smaller text">A−</button>
         <button id="bigger" type="button" aria-label="Bigger text">A+</button>
@@ -22,10 +23,14 @@
       <label class="toggle"><input id="showKorean" type="checkbox" checked><span>한국어</span></label>
     </div>
   </header>
+  <div id="closed" class="closed hidden" role="alert">
+    <p>이 주소로는 더 이상 연결할 수 없어요. 선생님께 새 주소를 받아 주세요.</p>
+    <p lang="en">This link has stopped working. Please ask your teacher for a new one.</p>
+  </div>
   <main id="captions" aria-live="polite"></main>
   <div id="empty" class="empty">
-    <div class="empty-icon">💬</div>
-    <p>선생님이 말하면 여기에 자막이 나와요.<br><span>Captions will appear here when your teacher speaks.</span></p>
+    <p>선생님이 말하면 여기에 자막이 나와요.</p>
+    <p lang="en">Captions will appear here when your teacher speaks.</p>
   </div>
   <script src="student.js"></script>
 </body>

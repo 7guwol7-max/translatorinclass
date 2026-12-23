@@ -19,6 +19,8 @@ export interface MicCaptureOptions {
   onVoiceLevel?: (db: number) => void;
   /** 교사 목소리를 모르면 익힐 때까지 구간을 보내지 않는다 (처음 쓰는 마이크) */
   holdUntilVoice?: boolean;
+  /** 수업 중에 마이크 연결이 끊김 (USB 수신기를 뺌, 블루투스가 끊김 등). stop() 으로 닫을 때는 부르지 않는다 */
+  onLost?: () => void;
   /** 마이크 시험: 교사가 직접 말하는 중이라 처음 들린 또렷한 말로 바로 목소리를 익힌다 */
   calibrating?: boolean;
 }
@@ -51,6 +53,8 @@ export class MicCapture {
   private segmenter: Segmenter | null = null;
   private params: SegmenterParams = FAST_PARAMS;
   private sensitivity: MicSensitivity;
+  /** 여는 도중에 stop() 을 불러도 마이크가 열린 채 남지 않게 */
+  private stopped = false;
   /** 말소리 판별 모델 대신 단순 판별기를 쓰는 중 */
   fallback = false;
 
@@ -58,8 +62,10 @@ export class MicCapture {
     this.sensitivity = options.sensitivity ?? 'normal';
   }
 
-  async start(): Promise<void> {
+  /** 마이크를 연다. 여는 동안 stop() 을 불렀으면 false */
+  async start(): Promise<boolean> {
     const model = await loadSpeechModel();
+    if (this.stopped) return false;
     const detector: SpeechDetector = model ? new SileroVad(model) : new PeriodicityDetector();
     this.fallback = model === null;
     this.segmenter = new Segmenter({
@@ -75,7 +81,7 @@ export class MicCapture {
       holdUntilVoice: this.options.holdUntilVoice,
       calibrating: this.options.calibrating,
     });
-    this.stream = await navigator.mediaDevices.getUserMedia({
+    const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         deviceId: this.options.deviceId ? { exact: this.options.deviceId } : undefined,
         channelCount: 1,
@@ -86,21 +92,41 @@ export class MicCapture {
         autoGainControl: false,
       },
     });
-    this.context = new AudioContext();
-    if (this.context.state === 'suspended') await this.context.resume();
-    await this.context.audioWorklet.addModule('capture-worklet.js');
-    const downsampler = new StreamingDownsampler(this.context.sampleRate, 16000);
-    const source = this.context.createMediaStreamSource(this.stream);
-    this.node = new AudioWorkletNode(this.context, 'capture-processor', { numberOfOutputs: 1 });
+    if (this.stopped) {
+      stream.getTracks().forEach((t) => t.stop());
+      return false;
+    }
+    this.stream = stream;
+    for (const track of stream.getAudioTracks()) {
+      track.addEventListener('ended', () => {
+        if (!this.stopped) this.options.onLost?.();
+      });
+    }
+    // 48kHz 로 고정한다: 정하지 않으면 스피커·헤드셋의 속도를 따라가 8kHz 짜리 블루투스 헤드셋에서 시작하지 못했다
+    const context = new AudioContext({ sampleRate: 48_000 });
+    this.context = context;
+    try {
+      if (context.state === 'suspended') await context.resume();
+      await context.audioWorklet.addModule('capture-worklet.js');
+    } catch (error) {
+      if (this.stopped) return false; // 여는 도중에 닫았다
+      await this.stop();
+      throw error;
+    }
+    if (this.stopped) return false;
+    const downsampler = new StreamingDownsampler(context.sampleRate, 16000);
+    const source = context.createMediaStreamSource(stream);
+    this.node = new AudioWorkletNode(context, 'capture-processor', { numberOfOutputs: 1 });
     this.node.port.onmessage = (event: MessageEvent<Float32Array>) => {
       this.segmenter?.push(downsampler.process(event.data));
     };
     // 출력은 소리 없이 destination 에 연결해야 브라우저가 노드를 계속 처리한다
-    const mute = this.context.createGain();
+    const mute = context.createGain();
     mute.gain.value = 0;
     source.connect(this.node);
     this.node.connect(mute);
-    mute.connect(this.context.destination);
+    mute.connect(context.destination);
+    return true;
   }
 
   /** 속도 설정·한도 상황에 맞춰 구간 길이를 바꾼다 */
@@ -130,6 +156,7 @@ export class MicCapture {
   }
 
   async stop(): Promise<void> {
+    this.stopped = true;
     this.segmenter?.flush();
     this.node?.port.close();
     this.node?.disconnect();
@@ -152,13 +179,16 @@ export function normalize(pcm: Float32Array): Float32Array {
 }
 
 export async function listMicrophones(): Promise<MediaDeviceInfo[]> {
-  // 장치 이름을 보려면 한 번은 마이크 권한을 받아야 한다
-  try {
-    const probe = await navigator.mediaDevices.getUserMedia({ audio: true });
-    probe.getTracks().forEach((t) => t.stop());
-  } catch {
-    // 권한이 없으면 이름 없이 목록만 보여준다
+  let devices = await navigator.mediaDevices.enumerateDevices();
+  if (!devices.some((d) => d.kind === 'audioinput' && d.label)) {
+    // 장치 이름을 보려면 한 번은 마이크 권한을 받아야 한다
+    try {
+      const probe = await navigator.mediaDevices.getUserMedia({ audio: true });
+      probe.getTracks().forEach((t) => t.stop());
+      devices = await navigator.mediaDevices.enumerateDevices();
+    } catch {
+      // 권한이 없으면 이름 없이 목록만 보여준다
+    }
   }
-  const devices = await navigator.mediaDevices.enumerateDevices();
   return devices.filter((d) => d.kind === 'audioinput' && d.deviceId !== 'communications');
 }

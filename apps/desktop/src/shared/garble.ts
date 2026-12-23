@@ -33,7 +33,7 @@ function decodeBase64(b64: string): Uint8Array {
   return out;
 }
 
-/** 완성형 2350자에 없는 한글 음절 (예: 읐, 섖, 먄). 실제 받아쓰기 107개에는 한 번도 없었다 */
+/** 완성형 2350자에 없는 한글 음절 (예: 읐, 섖, 먄). 실제 받아쓰기 107개 가운데 고장 난 3개에만 있었다 */
 export function rareHangul(text: string): string[] {
   commonHangul ??= decodeBase64(COMMON_HANGUL_B64);
   const out: string[] = [];
@@ -151,8 +151,18 @@ const KOREAN_TERMS_RU = [
   'кимчи', 'кимчхи', 'ханбок', 'чхусок', 'чусок', 'соллаль', 'кимбап', 'кимпап', 'пибимпап', 'бибимбап', 'пульгоги', 'бульгоги',
   'токпокки', 'ттокпокки', 'тток', 'ттеок', 'ттоккук', 'токкук', 'хангыль', 'хангуль', 'тхэквондо', 'тхэквон', 'кимджан', 'юннори', 'юнноль',
   'чосон', 'корё', 'кайагым', 'каягым', 'пхансори', 'самульнори', 'ханок', 'ондоль', 'сонбэ', 'хубэ', 'онни', 'оппа', 'нуна', 'хён',
-  'сонпхён', 'сонпён', 'чапчхэ', 'чапчэ', 'пхаджон', 'хотток', 'самгёпсаль', 'ттокпокки', 'кимчхиччигэ', 'норэбан', 'чимчильбан', 'хэнё',
+  'сонпхён', 'сонпён', 'чапчхэ', 'чапчэ', 'пхаджон', 'хотток', 'самгёпсаль', 'кимчхиччигэ', 'норэбан', 'чимчильбан', 'хэнё',
 ];
+
+/** 러시아어 명사·형용사의 격 어미 (ханбок → ханбоке, ханбоков) */
+const ENDINGS = /^(?:[аяоёеуюыиьй]|[оеё]м|[оеё]в|[оеё]й|[аяиы]м|[аяиы]х|[аяиы]ми|[оеь]ю|ой|ый|ий|ая|ое|ые|ие|ого|его|ому|ему|ую|ей)?$/;
+
+/** 아는 낱말(word)의 격 변화 꼴인지. 어간이 세 글자는 되어야 한다 */
+export function isFormOf(token: string, word: string): boolean {
+  if (token === word) return true;
+  const stem = word.replace(/[аяоёеуюыиьй]$/, '');
+  return stem.length >= 3 && token.startsWith(stem) && ENDINGS.test(token.slice(stem.length));
+}
 
 export interface GarbleSource {
   lang: string;
@@ -179,13 +189,14 @@ export class GarbleCheck {
   /** 고장으로 보이는 낱말·음절 (없으면 빈 배열). partial: 받는 중인 글 */
   check(r: GarbleSource, partial: boolean): string[] {
     const bad: string[] = [];
+    const extraText = this.extra();
     for (const text of [r.transcript, r.translations.ko ?? '']) {
-      for (const ch of rareHangul(text)) if (!this.learned.has(ch)) bad.push(ch);
+      for (const ch of rareHangul(text)) if (!this.learned.has(ch) && !extraText.includes(ch)) bad.push(ch);
     }
     const ru = r.translations.ru;
     if (ru && this.russian) {
-      const extra = new Set(normalizeRussian(this.extra()).match(/[а-я]+/g) ?? []);
-      const known = (w: string) => this.learned.has(w) || extra.has(w) || this.russian!.has(w);
+      const terms = [...this.learned, ...(normalizeRussian(extraText).match(/[а-я]+/g) ?? [])];
+      const known = (w: string) => this.russian!.has(w) || terms.some((t) => isFormOf(w, t));
       bad.push(...unknownRussianWords(ru, known, partial));
     }
     return bad;
