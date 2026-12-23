@@ -110,6 +110,7 @@ function isBounds(v: unknown): v is Bounds {
 export class SettingsStore {
   private current: Settings;
   private readonly file: string;
+  private writing: Promise<void> = Promise.resolve();
 
   constructor(dir: string) {
     this.file = path.join(dir, 'settings.json');
@@ -128,8 +129,23 @@ export class SettingsStore {
 
   async update(patch: Partial<Settings>): Promise<Settings> {
     this.current = sanitizeSettings(patch, this.current);
-    await fs.mkdir(path.dirname(this.file), { recursive: true });
-    await fs.writeFile(this.file, JSON.stringify(this.current, null, 2), 'utf8');
+    // 거의 동시에 두 번 저장해도 섞이지 않게 차례로 쓴다 (섞이면 파일이 깨져 다음에 설정이 모두 초기화된다)
+    const turn = this.writing.then(() => this.write());
+    this.writing = turn.catch(() => undefined);
+    await turn;
     return this.current;
+  }
+
+  /** 임시 파일에 다 쓴 뒤 이름을 바꾼다: 쓰는 도중 PC 가 꺼져도 앞 설정이 남는다 */
+  private async write(): Promise<void> {
+    await fs.mkdir(path.dirname(this.file), { recursive: true });
+    const text = JSON.stringify(this.current, null, 2);
+    const temp = `${this.file}.tmp`;
+    try {
+      await fs.writeFile(temp, text, 'utf8');
+      await fs.rename(temp, this.file);
+    } catch {
+      await fs.writeFile(this.file, text, 'utf8'); // 백신 등이 이름 바꾸기를 막으면 바로 쓴다
+    }
   }
 }

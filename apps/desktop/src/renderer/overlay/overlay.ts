@@ -43,7 +43,8 @@ function renderCaption(c: Caption): HTMLElement {
   if (c.speaker === 'teacher') {
     if (s.showKoreanOnOverlay || s.overlayLanguages.length === 0) box.append(line('ko', c.transcript, 'ko'));
     s.overlayLanguages.forEach((code, i) => {
-      const text = c.translations[code];
+      // 교사가 학생 언어로 한 말은 번역이 따로 없다: 원문 줄을 껐으면 그 언어 줄에 원문을 보여 준다
+      const text = c.translations[code] ?? (c.final && !s.showKoreanOnOverlay && c.lang === code ? c.transcript : '');
       if (text) box.append(line(`tr c${i}`, text, code, languageInfo(code)?.native ?? code));
     });
   } else {

@@ -375,6 +375,39 @@ describe('LiveEngine', () => {
     expect(t.finals().at(-1)!.translations).toEqual({ vi: 'Hôm nay chúng ta chào bằng tiếng Anh.', en: 'Today we will greet in English.' });
   });
 
+  it('한국어와 학생 언어를 섞어 말하면, 늦게 온 그 언어 번역을 다음 말이 아니라 그 말에 붙인다', async () => {
+    for (const tag of ['en', '']) {
+      const t = engineSetup({ studentLanguages: ['vi', 'en'] });
+      t.engine.start(['teacher']);
+      await vi.advanceTimersByTimeAsync(0);
+      const say = (id: number, text: string) => {
+        t.speak('teacher', id, 2);
+        t.conn('vi').h.onInput(text, tag, false);
+        t.engine.segment('teacher', id, second(2));
+        t.engine.end('teacher', id);
+      };
+      say(1, '따라 해 보세요. How are you doing today?');
+      await vi.advanceTimersByTimeAsync(300);
+      t.conn('vi').h.onOutput('Hãy lặp lại: How are you doing today?', false);
+      t.conn('vi').h.onTurnEnd();
+      await vi.advanceTimersByTimeAsync(200);
+      t.speak('teacher', 2, 0.3); // 다음 말을 시작했다
+      await vi.advanceTimersByTimeAsync(300);
+      t.conn('en').h.onOutput('Repeat after me: how are you doing today?', false);
+      t.conn('en').h.onTurnEnd();
+      say(2, '오늘은 날씨 표현을 배울 거예요.');
+      await vi.advanceTimersByTimeAsync(300);
+      t.conn('vi').h.onOutput('Hôm nay chúng ta học về thời tiết.', false);
+      t.conn('vi').h.onTurnEnd();
+      t.conn('en').h.onOutput('Today we will learn weather expressions.', false);
+      t.conn('en').h.onTurnEnd();
+      await vi.advanceTimersByTimeAsync(6_000);
+      const last = new Map(t.captions.map((c) => [c.seq, c]));
+      expect([...last.values()].map((c) => c.translations.en)).toEqual(['Repeat after me: how are you doing today?', 'Today we will learn weather expressions.']);
+      expect(t.fallbacks).toHaveLength(0);
+    }
+  });
+
   it('받아쓰기만 오고 번역이 하나도 없으면 기존 방식이 같은 자리를 다시 쓴다', async () => {
     const t = engineSetup();
     t.engine.start(['teacher']);

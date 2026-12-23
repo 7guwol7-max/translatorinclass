@@ -580,13 +580,16 @@ export class Pipeline {
     if (translator) {
       emit(result, joined?.translations ?? {}, false); // 받아쓰기는 Claude 번역을 기다리지 않고 먼저 보여준다
       try {
-        translations = await translator(s.claudeModel, {
-          transcript: fullTranscript,
-          sourceLang: lang,
-          targets: translationTargets(speaker, lang, s.studentLanguages),
-          glossary: s.glossary,
-          context,
-        });
+        translations = {
+          ...joined?.translations,
+          ...(await translator(s.claudeModel, {
+            transcript: fullTranscript,
+            sourceLang: lang,
+            targets: translationTargets(speaker, lang, s.studentLanguages),
+            glossary: s.glossary,
+            context,
+          })),
+        };
       } catch (error) {
         translations = joined?.translations ?? {};
         const message = error instanceof Error ? error.message : String(error);

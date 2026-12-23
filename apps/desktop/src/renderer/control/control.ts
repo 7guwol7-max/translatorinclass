@@ -89,7 +89,7 @@ function voiceLevelFor(deviceId: string): number | null {
 }
 
 const pendingVoice = new Map<string, number>();
-function saveVoiceLevels(): void {
+async function saveVoiceLevels(): Promise<void> {
   if (pendingVoice.size === 0) return;
   const next = { ...settings.micVoiceLevels };
   // 최근에 쓴 마이크가 뒤로 가게 (설정에는 10개까지만 남는다)
@@ -98,15 +98,15 @@ function saveVoiceLevels(): void {
     next[key] = db;
   }
   pendingVoice.clear();
-  void save({ micVoiceLevels: next });
+  await save({ micVoiceLevels: next }).catch(() => undefined); // 저장하지 못해도 수업은 시작할 수 있게
 }
-const flushVoiceLevels = debounce(saveVoiceLevels, 5_000);
+const flushVoiceLevels = debounce(() => void saveVoiceLevels(), 5_000);
 
 /** key: 마이크를 연 때의 micKey (여는 동안 Windows 기본 마이크가 바뀌어도 들은 장치에 적는다) */
 function rememberVoiceLevel(key: string, db: number): void {
   pendingVoice.set(key, Math.round(db * 10) / 10);
   // 처음 익힌 목소리는 바로 저장한다 (곧바로 끄더라도 다음 수업에 다시 익히지 않게)
-  if (settings.micVoiceLevels[key] === undefined) saveVoiceLevels();
+  if (settings.micVoiceLevels[key] === undefined) void saveVoiceLevels();
   else flushVoiceLevels();
 }
 
@@ -818,6 +818,8 @@ async function start(): Promise<void> {
   if (phase !== 'idle') return;
   phase = 'starting';
   startCancelled = false;
+  waitingForMic = false;
+  lostDefaultMic = '';
   renderListening();
   try {
     await stopMicTest();
@@ -874,10 +876,8 @@ async function stop(reason?: string): Promise<void> {
   phase = 'stopping';
   try {
     await inTurn(stopCaptures); // 남은 말을 먼저 보내고
-    saveVoiceLevels();
+    void saveVoiceLevels();
     voiceLearnedAt = -Infinity;
-    waitingForMic = false;
-    lostDefaultMic = '';
     await api.stopSession();
   } finally {
     listening = false;
@@ -1265,7 +1265,7 @@ async function stopWizMic(): Promise<void> {
   wizCapture = null;
   if (c) {
     await c.stop();
-    saveVoiceLevels();
+    await saveVoiceLevels();
   }
   clearLevel(wizView);
 }
@@ -1368,7 +1368,7 @@ async function stopMicTest(): Promise<void> {
   micTest = null;
   if (c) {
     await c.stop();
-    saveVoiceLevels(); // 곧바로 수업을 시작해도 방금 들은 크기를 쓰게
+    await saveVoiceLevels(); // 곧바로 수업을 시작해도 방금 들은 크기를 쓰게
   }
   clearLevel(micTestView);
   $('micTest').textContent = '마이크 시험하기';

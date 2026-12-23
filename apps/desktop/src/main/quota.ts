@@ -13,6 +13,8 @@ export interface LearnedLimits {
 export interface QuotaState {
   day: string;
   used: Record<string, number>;
+  /** 오늘 모델이 실제로 답한 수 (배운 하루 한도가 올라갔는지 볼 때 쓴다) */
+  answered?: Record<string, number>;
   /** 429 응답에서 배운 모델별 한도 (날짜가 바뀌어도 유지) */
   limits?: Record<string, LearnedLimits>;
 }
@@ -51,8 +53,6 @@ export class QuotaTracker {
   private sent = new Map<string, number[]>();
   private backoffUntil = new Map<string, number>();
   private exhausted = new Set<string>();
-  /** 오늘 이 프로그램을 켠 뒤 모델이 실제로 답한 수 */
-  private answered = new Map<string, number>();
 
   constructor(
     private readonly store: QuotaStore,
@@ -73,7 +73,6 @@ export class QuotaTracker {
       const limits = Object.fromEntries(Object.entries(this.state.limits ?? {}).flatMap(([m, l]) => (l.daily !== undefined ? [[m, { daily: l.daily }]] : [])));
       this.state = { day: today, used: {}, limits };
       this.exhausted.clear();
-      this.answered.clear();
       this.store.save(this.state);
     }
   }
@@ -129,8 +128,9 @@ export class QuotaTracker {
     // 배운 하루 한도보다 많이 답해 주면 한도가 올라간 것이다 (결제 연결 등): 배운 값을 버린다.
     // 실패하거나 중간에 끊은 요청은 받아 준 것인지 알 수 없어 세지 않는다
     if (answered) {
-      const n = (this.answered.get(model) ?? 0) + 1;
-      this.answered.set(model, n);
+      const answers = (this.state.answered ??= {});
+      const n = (answers[model] ?? 0) + 1;
+      answers[model] = n;
       const learned = this.state.limits?.[model];
       if (learned?.daily !== undefined && n > learned.daily) delete learned.daily;
     }
@@ -185,7 +185,6 @@ export class QuotaTracker {
     this.sent.clear();
     this.backoffUntil.clear();
     this.exhausted.clear();
-    this.answered.clear();
     this.store.save(this.state);
   }
 

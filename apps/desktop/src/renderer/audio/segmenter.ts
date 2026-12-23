@@ -626,7 +626,8 @@ export class Segmenter {
     // 목소리는 교사 목소리 크기 근처의 또렷한 말로만 배운다: 한참 작은 소리(멀리서 떠드는 소리)로 배우면 기준이 내려가 잡담을 더 받게 된다
     const clearSpeech = speechSec >= LEARN_MIN_SPEECH_SEC && range >= LEARN_MIN_RANGE_DB;
     if (this.voiceDb !== null ? (clearSpeech || asBefore) && !doubtful : this.opts.calibrating === true ? clearSpeech : this.looksClose(frames, level, speechSec)) {
-      this.learnVoice(level);
+      // 짧게 외친 말("조용!")로는 천천히 올린다: 두세 번에 확 올라가면 다음 평소 말이 걸러진다
+      this.learnVoice(level, asBefore && !this.looksClose(frames, level, speechSec));
     }
     const out = new Float32Array(frames.length * FRAME);
     frames.forEach((f, i) => out.set(f.samples, i * FRAME));
@@ -672,9 +673,9 @@ export class Segmenter {
   }
 
   /** 받아들인 구간의 목소리 크기(크게 말한 부분)로 교사 목소리 크기를 배운다 */
-  private learnVoice(level: number): void {
+  private learnVoice(level: number, slowly = false): void {
     const prev = this.voiceDb;
-    const next = prev === null ? level : prev + Math.min(VOICE_MAX_STEP_DB, (level - prev) * (level < prev ? VOICE_FALL : this.voiceCount < VOICE_SETTLED ? VOICE_RISE : VOICE_RISE_SETTLED));
+    const next = prev === null ? level : prev + Math.min(VOICE_MAX_STEP_DB, (level - prev) * (level < prev ? VOICE_FALL : this.voiceCount < VOICE_SETTLED && !slowly ? VOICE_RISE : VOICE_RISE_SETTLED));
     this.voiceDb = Math.round(next * 10) / 10;
     this.voiceCount++;
     this.holding = false; // 목소리를 익혔으니 기다림 끝

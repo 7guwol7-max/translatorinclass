@@ -474,11 +474,11 @@ export class LiveEngine {
   private view(ch: ChannelState, u: Utterance): View | null {
     const langs = this.deps.getSettings().studentLanguages;
     let lang = u.lang;
-    if (!lang) lang = ch.channel === 'teacher' ? 'ko' : guessLanguage(u.transcript, ['ko', ...langs]);
+    const guessed = guessLanguage(u.transcript, ['ko', ...langs]);
+    if (!lang) lang = guessed || (ch.channel === 'teacher' ? 'ko' : '');
     if (!lang && ch.channel === 'auto') return null;
     const speaker = speakerFor(ch.channel, lang);
     // 교사가 학생 언어로 말하면(영어 수업 등) 그 언어 세션은 옮길 것이 없어 답하지 않는다: 기다리지 않는다 (번역이 왔으면 쓴다)
-    const guessed = guessLanguage(u.transcript, ['ko', ...langs]);
     const spoken = guessed === 'ko' ? 'ko' : u.lang || guessed;
     const needed = speaker === 'teacher'
       ? liveTargets(ch.channel, langs).filter((t) => t !== 'ko' && (t !== spoken || Boolean(u.outputs[t]?.trim())))
@@ -515,7 +515,9 @@ export class LiveEngine {
       if (u.endedAt === null) break;
       const got = kind === 'in' ? u.inBy.has(s.target) : u.outAt[s.target] !== undefined;
       const quiet = got ? now - Math.max(u.endedAt, track.lastAt) >= QUIET_MS : now - u.endedAt >= SILENT_ADVANCE_MS;
-      const skip = kind === 'out' && this.relevant(ch, u, s.target) === false && !got;
+      // 한국어가 섞인 교사 말("따라 해 보세요. How are you?")은 그 언어 세션도 옮긴다: 늦게 온 글자를 다음 말에 붙이지 않는다
+      const mixed = s.target !== 'ko' && (u.transcript.match(/\p{Script=Hangul}/gu)?.length ?? 0) >= 4;
+      const skip = kind === 'out' && this.relevant(ch, u, s.target) === false && !mixed && !got;
       if (!track.done.has(u.id) && !quiet && !skip) break;
       i++;
     }

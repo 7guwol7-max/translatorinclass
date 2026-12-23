@@ -1,10 +1,13 @@
 // v0.8.0 점검에서 찾은 오류가 다시 생기지 않는지 본다
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import type { TranslateInput } from '../src/main/providers/claude';
 import { Pipeline, type PipelineDeps } from '../src/main/pipeline';
 import { QuotaTracker, type QuotaState } from '../src/main/quota';
 import { ModelPool } from '../src/main/model-pool';
+import { SettingsStore } from '../src/main/settings';
 import { ProviderError, classifyGeminiError, parseQuotaHint } from '../src/main/providers/errors';
 import { DEFAULT_SETTINGS, type Caption, type Settings, type StatusMessage } from '../src/shared/types';
 import type { SegmentResult } from '../src/shared/prompts';
@@ -180,6 +183,18 @@ describe('끊긴 문장 이어 붙이기', () => {
     }
   });
 
+  it('Claude 로 옮길 때도 빠진 언어의 앞 번역은 남긴다', async () => {
+    const answers = [{ vi: 'Hôm nay của thực vật', zh: '今天我们学习植物的' }, { vi: 'Hôm nay học quang hợp của thực vật.' }];
+    const t = setup(['a'], async (n) => ({ lang: 'ko', transcript: n === 1 ? '오늘은 식물의' : '광합성을 배워요.', translations: {}, complete: n !== 1 }), { studentLanguages: ['vi', 'zh'], translator: 'claude' }, {
+      getTranslator: () => async () => answers.shift() ?? {},
+    });
+    t.pipeline.enqueue('teacher', second(1));
+    await vi.advanceTimersByTimeAsync(100);
+    t.pipeline.enqueue('teacher', second(1));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(t.screen().map((c) => c.translations)).toEqual([{ vi: 'Hôm nay học quang hợp của thực vật.', zh: '今天我们学习植物的' }]);
+  });
+
   it('판단 기준: 앞 번역의 낱말이 남아 있으면 이어진 말', () => {
     expect(keepsPrevious({ ru: 'Сегодня мы будем изучать фотосинтез' }, { ru: 'Сегодня мы будем изучать фотосинтез растений.' })).toBe(true);
     expect(keepsPrevious({ ru: 'Сегодня мы будем изучать фотосинтез' }, { ru: 'Поднимите руку, у кого есть вопросы.' })).toBe(false);
@@ -205,6 +220,18 @@ describe('한도', () => {
     quota.reset();
     expect(quota.isExhausted('a')).toBe(false);
     expect(quota.used('a')).toBe(0);
+  });
+
+  it('수업마다 프로그램을 껐다 켜도 오늘 답한 수를 이어 센다', () => {
+    const box: { saved: QuotaState | null } = { saved: { day: '2026-10-11', used: {}, limits: { a: { daily: 250 } } } };
+    const open = () => new QuotaTracker({ load: () => box.saved, save: (s) => { box.saved = JSON.parse(JSON.stringify(s)); } }, () => ({ daily: 2000, perMinute: 60 }));
+    const first = open();
+    for (let i = 0; i < 200; i++) first.count('a', true);
+    expect(first.limits('a').daily).toBe(250);
+    const next = open();
+    for (let i = 0; i < 200; i++) next.count('a', true);
+    expect(next.limits('a').daily).toBe(2000);
+    expect(next.remaining('a')).toBe(1600);
   });
 
   it('배운 분당 한도는 날이 바뀌면 다시 배운다', () => {
@@ -369,6 +396,28 @@ describe('걸러내기', () => {
     expect(bad('', '똠얌꿍은 태국 음식이에요.')).toEqual([]);
     expect(isFormOf('ханбоков', 'ханбок')).toBe(true);
     expect(isFormOf('ханбократ', 'ханбок')).toBe(false);
+  });
+});
+
+describe('설정 저장', () => {
+  it('거의 동시에 여러 번 저장해도 파일이 깨지지 않고 마지막 설정이 남는다', async () => {
+    vi.useRealTimers();
+    const dir = mkdtempSync(path.join(tmpdir(), 'settings-'));
+    try {
+      const store = new SettingsStore(dir);
+      for (let round = 0; round < 60; round++) {
+        await Promise.all([
+          store.update({ glossary: '광합성=photosynthesis\n'.repeat(400) }),
+          store.update({ glossary: `끝${round}` }),
+          store.update({ teacherMicId: round % 2 ? '' : 'usb-1' }),
+        ]);
+        const read = JSON.parse(readFileSync(path.join(dir, 'settings.json'), 'utf8')) as Settings;
+        expect(read).toMatchObject({ glossary: `끝${round}`, teacherMicId: round % 2 ? '' : 'usb-1' });
+      }
+      expect(new SettingsStore(dir).get().glossary).toBe('끝59');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
