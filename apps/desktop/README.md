@@ -16,7 +16,16 @@ Linux/macOS 에서는 NSIS 설치 파일을 만들 때 wine 이 필요하므로 
 1. `package.json` 의 `version` 을 올린다 (예: `0.1.1`)
 2. 기본 브랜치에 푸시한다 (또는 `v0.1.1` 태그를 올린다)
 3. GitHub Actions 가 Windows 에서 설치판·설치 없는 판을 만들고, 그 버전의 Release(`v0.1.1`)가 없으면 새로 만들어 붙인다.
+   자동 업데이트에 쓰는 `latest.yml` 과 `.blockmap` 도 함께 붙는다 (지우면 쓰던 사람이 새 버전을 받지 못한다).
    파일 이름이 버전과 상관없이 같아서 `releases/latest/download/ClassroomInterpreter-Setup.exe` 링크가 항상 최신판을 가리킨다.
+
+## 자동 업데이트
+- `electron-updater` 로 GitHub Release 의 `latest.yml` 을 본다. 순서는 `src/main/update.ts`(시험은 `test/update.test.ts`), 받고 설치하는 일은 `src/main/update-engine.ts`
+- 켜고 5초 뒤와 6시간마다 확인 → 수업이 아닐 때 받기(바뀐 부분만) → 닫을 때 조용히 설치. 받던 중에 수업을 시작하면 멈추고, 끝나고 8초 뒤 다시 받는다
+- 설치를 맡긴 기록(`userData/update.json`): 같은 버전을 두 번 맡겨도 옛 버전이면 직접 받도록 안내한다. 설치가 도는 동안 옛 버전을 켜면 알림을 띄우고 바로 끝낸다
+- 압축판(실행 파일 옆에 제거 프로그램이 없음)은 알려 주기만 한다
+- 코드 서명이 없어 받은 파일은 `latest.yml` 의 SHA-512 로만 확인한다. 저장소에 글을 쓸 수 있는 사람은 누구나 업데이트를 내보낼 수 있으므로 GitHub 계정의 2단계 인증을 켜 둔다
+- CI 의 **설치하고 업데이트해 보기**(`scripts/update-e2e.mjs`)가 Windows 에서 설치 → 받기 → 닫기 → 새 버전을 실제로 해 보고, 되지 않으면 Release 를 만들지 않는다
 
 ## 구조
 ```
@@ -28,6 +37,8 @@ src/
 │   ├── live.ts              # (시험) Live 모드: 목표 언어별 Live 세션, 서버 글자를 말 한 덩이에 붙이기, 무응답이면 pipeline 으로 넘기기, 세션 교체
 │   ├── model-pool.ts        # 모델 묶음: 잰 응답 속도로 가장 빠른 모델 고르기, 오류 시 잠시 쉼, 없어진 모델 빼기 (속도 기록 저장)
 │   ├── quota.ts             # 무료 한도(모델별): 일일 사용량(태평양 시간 자정 초기화), 최근 60초 분당 한도, 429 대기, 429 의 실제 한도 배우기
+│   ├── update.ts            # 자동 업데이트 순서 (확인 → 수업이 아닐 때 받기 → 닫을 때 설치)
+│   ├── update-engine.ts     # electron-updater 로 받고 설치하기, 압축판 구분, 설치 기록
 │   ├── overlay-layout.ts    # 자막 창 위치 계산 (화면·9칸 위치·너비·높이)
 │   ├── keystore.ts          # 교사 키를 safeStorage(DPAPI)로 암호화 저장
 │   ├── settings.ts          # 설정 검증·저장
