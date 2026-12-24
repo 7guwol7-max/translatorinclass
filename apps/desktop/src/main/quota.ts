@@ -13,6 +13,8 @@ export interface LearnedLimits {
 export interface QuotaState {
   day: string;
   used: Record<string, number>;
+  /** 오늘 모델이 실제로 답한 수 (배운 하루 한도가 올라갔는지 볼 때 쓴다) */
+  answered?: Record<string, number>;
   /** 429 응답에서 배운 모델별 한도 (날짜가 바뀌어도 유지) */
   limits?: Record<string, LearnedLimits>;
 }
@@ -67,7 +69,9 @@ export class QuotaTracker {
   private roll(): void {
     const today = pacificDay(this.now());
     if (today !== this.state.day) {
-      this.state = { day: today, used: {}, limits: this.state.limits };
+      // 배운 하루 한도는 남기고, 분당 한도는 날마다 새로 배운다 (한도가 올라가도 옛 값에 묶여 있지 않게)
+      const limits = Object.fromEntries(Object.entries(this.state.limits ?? {}).flatMap(([m, l]) => (l.daily !== undefined ? [[m, { daily: l.daily }]] : [])));
+      this.state = { day: today, used: {}, limits };
       this.exhausted.clear();
       this.store.save(this.state);
     }
@@ -111,10 +115,25 @@ export class QuotaTracker {
     this.sent.set(model, list);
   }
 
-  /** 한도에 잡히는 요청 하나 (성공, 또는 429 가 아닌 실패) */
-  count(model: string): void {
+  /** 서버에 닿지 못한 요청: 분당 수에서 뺀다 */
+  unsend(model: string): void {
+    this.sent.get(model)?.pop();
+  }
+
+  /** 한도에 잡히는 요청 하나 (성공, 또는 429 가 아닌 실패). answered: Google 이 실제로 답을 준 요청 */
+  count(model: string, answered = false): void {
     this.roll();
-    this.state.used[model] = (this.state.used[model] ?? 0) + 1;
+    const used = (this.state.used[model] ?? 0) + 1;
+    this.state.used[model] = used;
+    // 배운 하루 한도보다 많이 답해 주면 한도가 올라간 것이다 (결제 연결 등): 배운 값을 버린다.
+    // 실패하거나 중간에 끊은 요청은 받아 준 것인지 알 수 없어 세지 않는다
+    if (answered) {
+      const answers = (this.state.answered ??= {});
+      const n = (answers[model] ?? 0) + 1;
+      answers[model] = n;
+      const learned = this.state.limits?.[model];
+      if (learned?.daily !== undefined && n > learned.daily) delete learned.daily;
+    }
     this.store.save(this.state);
   }
 
@@ -151,9 +170,22 @@ export class QuotaTracker {
     this.exhausted.add(model);
   }
 
+  /**
+   * 오늘 한도를 다 썼는지: Google 이 그렇게 답했을 때만 (429, 사용량에 잡히지 않음).
+   * 세어 둔 수나 전에 배운 한도로 미리 막지 않는다: 한도가 올라갔거나 키를 바꿨으면 쓸 수 있는데도 멈추게 된다.
+   */
   isExhausted(model: string): boolean {
     this.roll();
-    return this.exhausted.has(model) || this.used(model) >= this.limits(model).daily;
+    return this.exhausted.has(model);
+  }
+
+  /** 키를 바꿨을 때: 앞 키로 센 사용량과 배운 한도를 지운다 */
+  reset(): void {
+    this.state = { day: pacificDay(this.now()), used: {}, limits: {} };
+    this.sent.clear();
+    this.backoffUntil.clear();
+    this.exhausted.clear();
+    this.store.save(this.state);
   }
 
   /** 여러 모델을 합쳐 본 한도 상황: 남은 양이 20% 아래면 절약, 모두 소진이면 exhausted */

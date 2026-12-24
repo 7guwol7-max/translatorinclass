@@ -34,15 +34,19 @@ export class ProviderError extends Error {
   }
 }
 
-/** 429 본문의 quotaId·quotaValue 에서 어떤 한도에 걸렸는지 읽는다 */
+/** 429 본문의 quotaId·quotaValue 에서 어떤 한도에 걸렸는지 읽는다. 여러 개면 가장 오래 막히는 것(하루 → 분당 → 토큰) */
 export function parseQuotaHint(message: string): QuotaHint | undefined {
-  const id = /"?quotaId"?\s*[:=]\s*"?([A-Za-z0-9_-]+)/.exec(message)?.[1] ?? '';
-  const value = /"?quotaValue"?\s*[:=]\s*"?(\d+)/.exec(message)?.[1];
-  const limit = value ? Number(value) : undefined;
-  if (/Token/i.test(id)) return { scope: 'tokens', limit };
-  if (/PerDay/i.test(id)) return { scope: 'daily', limit };
-  if (/PerMinute/i.test(id)) return { scope: 'perMinute', limit };
-  return undefined;
+  const text = message.replace(/\\+"/g, '"'); // 본문이 한 번 더 감싸여 오면 따옴표가 \" 로 온다
+  const hints: QuotaHint[] = [];
+  const ids = [...text.matchAll(/"?quotaId"?\s*[:=]\s*"?([A-Za-z0-9_-]+)/g)];
+  const values = [...text.matchAll(/"?quotaValue"?\s*[:=]\s*"?(\d+)/g)];
+  ids.forEach(([, id], i) => {
+    const limit = ids.length === values.length ? Number(values[i][1]) : ids.length === 1 && values[0] ? Number(values[0][1]) : undefined;
+    if (/Token/i.test(id)) hints.push({ scope: 'tokens', limit });
+    else if (/PerDay/i.test(id)) hints.push({ scope: 'daily', limit });
+    else if (/PerMinute/i.test(id)) hints.push({ scope: 'perMinute', limit });
+  });
+  return hints.find((h) => h.scope === 'daily') ?? hints.find((h) => h.scope === 'perMinute') ?? hints[0];
 }
 
 interface StatusLike {
@@ -60,7 +64,7 @@ export function classifyGeminiError(error: unknown): ProviderError {
   // 우리가 끊은 요청은 gemini.ts 가 signal 로 먼저 걸러 낸다. 여기 오는 AbortError 는 SDK 의 시간 초과다.
   if (e instanceof Error && (e.name === 'AbortError' || e.name === 'TimeoutError')) return new ProviderError('network', 'Gemini 응답이 너무 늦습니다');
   if (status === 429 || /RESOURCE_EXHAUSTED/.test(message)) {
-    const retry = /"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/.exec(message);
+    const retry = /\\*"retryDelay\\*"\s*:\s*\\*"(\d+(?:\.\d+)?)s/.exec(message);
     const retryAfterMs = retry ? Math.ceil(Number(retry[1]) * 1000) : undefined;
     const quota = parseQuotaHint(message) ?? (/PerDay/i.test(message) ? { scope: 'daily' as const } : undefined);
     if (quota?.scope === 'daily') return new ProviderError('daily_quota', '오늘 무료 요청 한도를 다 썼습니다', retryAfterMs, quota);

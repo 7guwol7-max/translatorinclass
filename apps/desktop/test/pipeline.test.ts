@@ -212,13 +212,17 @@ describe('Pipeline', () => {
     expect(captions).toHaveLength(1);
   });
 
-  it('설정한 일일 한도에 닿으면 더 보내지 않고 알린다', async () => {
-    const { pipeline, calls, statuses } = setup({ dailyRequestLimit: 2 });
-    for (let i = 0; i < 4; i++) {
+  it('Google 이 오늘 한도를 다 썼다고 답하면 더 보내지 않고 알린다', async () => {
+    let n = 0;
+    const { pipeline, statuses } = setup({ dailyRequestLimit: 2 }, async () => {
+      if (n++ >= 3) throw new ProviderError('daily_quota', '한도', undefined, { scope: 'daily', limit: 3 });
+      return { lang: 'ko', transcript: `문장 ${n}`, translations: {} };
+    });
+    for (let i = 0; i < 6; i++) {
       pipeline.enqueue(i % 2 ? 'student' : 'teacher', second(1));
       await vi.runAllTimersAsync();
     }
-    expect(calls).toHaveLength(2);
+    expect(n).toBe(4); // 설정의 짐작값(2)을 넘겨도 받아 주는 동안은 보내고, 거절된 뒤에는 보내지 않는다
     expect(statuses.some((s) => s.level === 'error' && s.text.includes('한도'))).toBe(true);
     expect(pipeline.quotaStatus().pressure).toBe('exhausted');
   });

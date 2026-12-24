@@ -4,7 +4,7 @@
 // 누를 곳에는 빨간 번호를 붙인다 (설명서 본문의 ①②③ 과 같은 번호).
 //
 // 사용: cd apps/desktop && npm run build && cd ../.. && node tools/manual/capture.mjs
-// 필요: Playwright(Chromium), 한글 글꼴 Pretendard (Windows 의 맑은 고딕 대신)
+// 필요: Playwright(Chromium). 앱 화면의 글꼴은 앱에 든 것을 쓰고, 슬라이드에만 Pretendard 가 있으면 좋다.
 import { createRequire } from 'node:module';
 import http from 'node:http';
 import { readFile, mkdir } from 'node:fs/promises';
@@ -28,7 +28,7 @@ const SETTINGS = {
   geminiModelMode: 'auto', modelPreference: 'fast', hedgeRequests: true,
   liveMode: false, liveModel: 'gemini-3.5-live-translate-preview',
   liveModels: ['gemini-3.1-flash-live-preview', 'gemini-3.5-live-translate-preview', 'gemini-3.5-transcribe-live', 'gemini-3.8-live'],
-  onboarded: true, consentAcknowledged: true,
+  onboarded: true, guideSeen: true, consentAcknowledged: true,
   geminiModel: 'gemini-3.1-flash-lite', geminiModels: [], geminiFallbackModel: '',
   translator: 'gemini', claudeModel: 'claude-opus-5-5',
   studentLanguages: ['vi', 'zh', 'ru'], overlayLanguages: ['vi', 'zh', 'ru'], showKoreanOnOverlay: true,
@@ -65,8 +65,8 @@ const BASE = {
   link: { enabled: false, urls: [], clients: 0, error: null },
   listening: false,
   displays: [
-    { id: 1, label: '화면 1 (주 모니터) · 1920×1080 · 150%', primary: true },
-    { id: 2, label: '화면 2 · 1920×1080', primary: false },
+    { id: 1, label: '화면 1 (주 모니터), 1920×1080, 배율 150%', primary: true },
+    { id: 2, label: '화면 2, 1920×1080', primary: false },
   ],
   devices: [
     { deviceId: 'default', kind: 'audioinput', label: '기본값 - 마이크(Realtek(R) Audio)', groupId: 'a' },
@@ -168,12 +168,6 @@ function installApi(state) {
   };
   // 마이크 이름은 한국어 Windows 처럼 (소리는 Chromium 가짜 마이크)
   if (navigator.mediaDevices) navigator.mediaDevices.enumerateDevices = async () => state.devices;
-  // Windows 의 맑은 고딕 대신 비슷한 Pretendard 로
-  document.addEventListener('DOMContentLoaded', () => {
-    const style = document.createElement('style');
-    style.textContent = ':root:root { --font: "Pretendard", sans-serif; } textarea, table.models td.name { font-family: "DejaVu Sans Mono", "Pretendard", monospace !important; }';
-    document.head.append(style);
-  });
 }
 
 /** 누를 곳에 빨간 테두리와 번호 (dx·dy: 번호가 글자를 가리지 않게 옮기기) */
@@ -190,11 +184,13 @@ function addMarks(items) {
     const r = { left, top, right: Math.max(...rects.map((x) => x.right)), width: Math.max(...rects.map((x) => x.right)) - left, height: Math.max(...rects.map((x) => x.bottom)) - top };
     const pad = it.pad ?? 5;
     const box = document.createElement('div');
+    box.className = 'manual-mark';
     Object.assign(box.style, {
       position: 'fixed', left: `${r.left - pad}px`, top: `${r.top - pad}px`, width: `${r.width + pad * 2}px`, height: `${r.height + pad * 2}px`,
       border: '3px solid #e5484d', borderRadius: '10px', zIndex: '99999', pointerEvents: 'none', boxShadow: '0 0 0 4px rgba(229,72,77,.15)',
     });
     const badge = document.createElement('div');
+    badge.className = 'manual-mark';
     badge.textContent = String(it.n);
     const bx = (it.right ? r.right + pad - 14 : r.left - pad - 14) + (it.dx ?? 0);
     Object.assign(badge.style, {
@@ -208,7 +204,7 @@ function addMarks(items) {
 
 // ── 정적 서버 (dist/renderer + 슬라이드) ─────────────────────────
 
-const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.map': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png' };
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.map': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2' };
 
 function serve() {
   const server = http.createServer(async (req, res) => {
@@ -255,39 +251,59 @@ async function main() {
     if (marks.length) await (frame ?? page).evaluate(addMarks, marks);
     await page.waitForTimeout(150);
     const opts = { path: path.join(OUT, `${name}.png`), animations: 'disabled', caret: 'hide' };
-    if (clip) opts.clip = typeof clip === 'string' ? await clipOf(page, clip, clip.startsWith('.page[') ? 6 : 22) : clip;
+    if (clip) opts.clip = typeof clip === 'string' || Array.isArray(clip) ? await clipOf(page, [].concat(clip)) : clip;
     await page.screenshot(opts);
     shots.push(name);
   }
-  async function clipOf(page, sel, margin = 22) {
-    const box = await page.locator(sel).first().boundingBox();
+  /** 여러 칸을 모두 담는 네모. 창(.sheet)은 둘레를 조금 넉넉히 자른다 */
+  async function clipOf(page, sels) {
+    const boxes = await Promise.all(sels.map((sel) => page.locator(sel).first().boundingBox()));
+    const margin = sels[0].includes('.sheet') || sels[0].startsWith('#') ? 18 : 6;
     const vp = page.viewportSize();
-    const x = Math.max(0, box.x - margin);
-    const y = Math.max(0, box.y - margin);
-    return { x, y, width: Math.min(vp.width - x, box.width + margin * 2), height: Math.min(vp.height - y, box.height + margin * 2) };
+    const x = Math.max(0, Math.min(...boxes.map((b) => b.x)) - margin);
+    const y = Math.max(0, Math.min(...boxes.map((b) => b.y)) - margin);
+    const right = Math.max(...boxes.map((b) => b.x + b.width)) + margin;
+    const bottom = Math.max(...boxes.map((b) => b.y + b.height)) + margin;
+    return { x, y, width: Math.min(vp.width, right) - x, height: Math.min(vp.height, bottom) - y };
   }
+  const clearMarks = (page) => page.evaluate(() => document.querySelectorAll('.manual-mark').forEach((el) => el.remove()));
   async function done({ page, context, errors }) {
     if (errors.length) throw new Error(`화면 오류: ${errors.join(' / ')}`);
     await page.close();
     await context.close();
   }
 
-  // 1) 처음 설정
+  const TOUR = '#tour .sheet';
+  const WIZ = '#wizard .sheet';
+
+  // 1) 처음 실행하면 나오는 사용 방법 안내
   {
     const state = clone(BASE);
+    state.settings.guideSeen = false;
     state.settings.onboarded = false;
     state.keys = { gemini: null, claude: null, aihub: null };
     const s = await open(state);
+    await shot(s.page, 'tour', { clip: TOUR, marks: [{ sel: '#tourSteps', n: 1, pad: 2, right: true }, { sel: '#tourNext', n: 2 }, { sel: '#tourSkip', n: 3 }] });
+    await done(s);
+  }
+
+  // 2) 처음 설정
+  {
+    const state = clone(BASE);
+    state.settings.onboarded = false;
+    state.settings.consentAcknowledged = false;
+    state.keys = { gemini: null, claude: null, aihub: null };
+    const s = await open(state);
     const { page } = s;
-    await shot(page, 'wizard-1-start', { clip: '.wiz-card', marks: [{ sel: '.consent', n: 1 }, { sel: '#wizNext', n: 2 }] });
-    await page.reload();
-    await page.waitForTimeout(600);
+    await shot(page, 'wizard-1-start', { clip: WIZ, marks: [{ sel: '#wizard .consent', n: 1 }, { sel: '#wizNext', n: 2 }] });
+    await clearMarks(page);
+    await page.check('#wizConsent');
     await page.click('#wizNext');
     await page.fill('#wizKey', 'AIzaSyD-example-key-0000000000000000');
     await page.click('#wizKeySave');
-    await page.waitForTimeout(300);
+    await page.waitForFunction(() => document.getElementById('wizKeyResult')?.textContent?.includes('✓'), null, { timeout: 5000 });
     await page.fill('#wizKey', 'AIzaSyD-example-key-0000000000000000');
-    await shot(page, 'wizard-2-key', { clip: '.wiz-card', marks: [{ sel: '.wiz-step[data-step="1"] .howto .btn.link', n: 1, pad: 3 }, { sel: '#wizKey', n: 2 }, { sel: '#wizKeySave', n: 3 }] });
+    await shot(page, 'wizard-2-key', { clip: WIZ, marks: [{ sel: '.wiz-step[data-step="1"] .steps .btn.link', n: 1, pad: 3 }, { sel: '#wizKey', n: 2 }, { sel: '#wizKeySave', n: 3 }] });
     await done(s);
   }
   {
@@ -299,30 +315,35 @@ async function main() {
     await page.click('#wizNext');
     await page.click('#wizNext');
     await page.waitForTimeout(200);
-    await shot(page, 'wizard-3-langs', { clip: '.wiz-card', marks: [{ sel: '#wizLangs', n: 1, pad: 8 }] });
-    await page.reload();
-    await page.waitForTimeout(600);
-    for (let i = 0; i < 3; i++) await page.click('#wizNext');
+    await shot(page, 'wizard-3-langs', { clip: WIZ, marks: [{ sel: '#wizLangs', n: 1, pad: 8 }] });
+    await clearMarks(page);
+    await page.click('#wizNext');
     // 말소리를 한 번 다 듣고 목소리 크기를 기억해 선(문턱)이 자리 잡을 때까지
     await page.waitForFunction(() => document.getElementById('wizMicNote')?.textContent?.includes('잘 들려요'), null, { timeout: 15000 });
     await page.waitForTimeout(4500);
-    await shot(page, 'wizard-4-mic', { clip: '.wiz-card', marks: [{ sel: '#wizMic', n: 1, dy: 12 }, { sel: '.wiz-step[data-step="3"] .seg', n: 2 }, { sel: ['#wizLevel', '#wizMicNote'], n: 3, dy: 10 }] });
-    await page.reload();
-    await page.waitForTimeout(600);
-    for (let i = 0; i < 4; i++) await page.click('#wizNext');
+    await shot(page, 'wizard-4-mic', { clip: WIZ, marks: [{ sel: '#wizMic', n: 1, dy: 12 }, { sel: '#wizMicModeSeg', n: 2 }, { sel: ['#wizLevel', '#wizMicNote'], n: 3, dy: 10 }] });
+    await clearMarks(page);
+    await page.click('#wizNext');
     await page.waitForTimeout(300);
-    await shot(page, 'wizard-5-done', { clip: '.wiz-card', marks: [{ sel: '#wizNext', n: 1 }] });
+    await shot(page, 'wizard-5-done', { clip: WIZ, marks: [{ sel: '#wizNext', n: 1 }] });
     await done(s);
   }
 
-  // 2) 수업 화면: 시작 전
+  // 3) 수업 화면: 시작 전
   {
     const s = await open(clone(BASE));
-    await shot(s.page, 'class-ready', { marks: [{ sel: '#bigStart', n: 1, pad: 8 }, { sel: '.hero-quick', n: 2 }, { sel: '.card.usage', n: 3 }, { sel: '.sidebar', n: 4, pad: -2, right: true }] });
+    await shot(s.page, 'class-ready', {
+      marks: [
+        { sel: '#bigStart', n: 1, pad: 6 },
+        { sel: '.quick-list', n: 2, pad: 3 },
+        { sel: '#quota', n: 3, pad: 1, right: true, dx: -8 },
+        { sel: '.nav[data-page="guide"]', n: 4, pad: 1, right: true, dx: -8 },
+      ],
+    });
     await done(s);
   }
 
-  // 3) 수업 화면: 듣는 중 (기본 방식)
+  // 4) 수업 화면: 듣는 중 (기본 방식)
   {
     const s = await open(clone(BASE));
     const { page } = s;
@@ -335,11 +356,13 @@ async function main() {
     // 말하는 중(초록 막대)에 찍는다
     await page.waitForFunction(() => document.querySelectorAll('#heroLevel i.on').length >= 8, null, { timeout: 15000 });
     await page.waitForTimeout(300);
-    await shot(page, 'class-listening', { marks: [{ sel: '#bigStart', n: 1, pad: 8 }, { sel: '#topLatency', n: 2, dx: -9 }, { sel: '#heroLevel', n: 3, pad: 6 }, { sel: '#log', n: 4, pad: -4 }] });
+    await shot(page, 'class-listening', { marks: [{ sel: '#bigStart', n: 1, pad: 6 }, { sel: '#heroSub', n: 2, pad: 3 }, { sel: '#heroLevel', n: 3, pad: 6 }, { sel: '#log', n: 4, pad: -6 }] });
+    await clearMarks(page);
+    await shot(page, 'class-plain');
     await done(s);
   }
 
-  // 3-1) 처음 쓰는 마이크로 수업을 시작: 선생님 목소리를 익히는 중 (첫 문장을 다 듣기 전에 찍는다)
+  // 4-1) 처음 쓰는 마이크로 수업을 시작: 선생님 목소리를 익히는 중 (첫 문장을 다 듣기 전에 찍는다)
   {
     const state = clone(BASE);
     state.settings.micVoiceLevels = {};
@@ -348,11 +371,11 @@ async function main() {
     await page.click('#bigStart');
     await page.waitForFunction(() => !document.getElementById('skipVoiceLearn')?.classList.contains('hidden'), null, { timeout: 5000 });
     await page.waitForTimeout(250);
-    await shot(page, 'class-learning', { clip: '.hero', marks: [{ sel: ['#heroTitle', '#heroSub'], n: 1, pad: 6 }, { sel: '#skipVoiceLearn', n: 2, pad: 4 }] });
+    await shot(page, 'class-learning', { clip: '.dock', marks: [{ sel: ['#heroTitle', '#heroSub'], n: 1, pad: 6 }, { sel: '#skipVoiceLearn', n: 2, pad: 4 }] });
     await done(s);
   }
 
-  // 4) 자막 창: 수업 슬라이드 위에 뜬 모습, 마우스를 올렸을 때 도구 막대
+  // 5) 자막 창: 수업 슬라이드 위에 뜬 모습, 마우스를 올렸을 때 도구 막대
   {
     const state = clone(BASE);
     state.listening = true;
@@ -376,9 +399,9 @@ async function main() {
     await done(s);
   }
 
-  // 5) 설정 화면들
-  const pageShot = async (pageName, name, state, { prepare, marks, clip } = {}) => {
-    const s = await open(state);
+  // 6) 메뉴의 화면들 (clip: 여러 칸을 묶어 자를 수 있다)
+  const pageShot = async (pageName, name, state, { prepare, marks, clip, height } = {}) => {
+    const s = await open(state, { height });
     await s.page.click(`.nav[data-page="${pageName}"]`);
     await s.page.waitForTimeout(250);
     if (prepare) await prepare(s.page);
@@ -386,8 +409,13 @@ async function main() {
     await done(s);
   };
 
+  await pageShot('guide', 'page-guide', clone(BASE), {
+    height: 720,
+    marks: [{ sel: '#guideToc', n: 1, pad: 2, right: true }, { sel: '#openTour', n: 2, pad: 3 }, { sel: '#reopenWizard', n: 3, pad: 3 }],
+    clip: '#content',
+  });
   await pageShot('overlay', 'page-overlay', clone(BASE), {
-    marks: [{ sel: '#displayList', n: 1 }, { sel: '#anchorGrid', n: 2, pad: 8 }, { sel: '#fontSize', n: 3 }, { sel: '#resetOverlay', n: 4 }, { sel: '#overlayReport', n: 5 }],
+    marks: [{ sel: '#displayList', n: 1 }, { sel: '#anchorGrid', n: 2, pad: 8 }, { sel: ['label:has(#widthPct)', 'label:has(#fontSize)'], n: 3, pad: 6 }, { sel: '#resetOverlay', n: 4 }, { sel: '#overlayReport', n: 5 }],
   });
   await pageShot('langs', 'page-langs', clone(BASE), {
     marks: [{ sel: '#studentLangs', n: 1, pad: 8 }, { sel: '#overlayLangs', n: 2, pad: 8 }],
@@ -400,9 +428,9 @@ async function main() {
     },
     marks: [
       { sel: '#teacherMic', n: 1, dy: 12 },
-      { sel: '.page[data-page="mic"] .card > .seg', n: 2 },
-      { sel: '.page[data-page="mic"] .field .seg', n: 3, dy: 12 },
-      { sel: '.page[data-page="mic"] .mic-test', n: 4 },
+      { sel: '#micModeRow .seg', n: 2, dy: 6 },
+      { sel: '#micSensRow .seg', n: 3, dy: 12 },
+      { sel: '#micTestCard .mic-test', n: 4 },
       { sel: '#studentMic', n: 5, dy: 12 },
     ],
   });
@@ -422,15 +450,16 @@ async function main() {
       prepare: async (page) => {
         await page.click('#liveTest');
         await page.waitForTimeout(300);
+        await page.evaluate(() => document.getElementById('liveCard').scrollIntoView({ block: 'center' }));
       },
-      clip: '.page[data-page="speed"] .card:nth-of-type(1)',
+      clip: '#liveCard',
       marks: [{ sel: '#liveMode', n: 1, pad: 6 }, { sel: '#liveModel', n: 2 }, { sel: '#liveTest', n: 3 }, { sel: '#liveBadge', n: 4, right: true }],
     });
   }
   await pageShot('speed', 'page-speed', clone(BASE), {
-    prepare: async (page) => page.evaluate(() => document.querySelector('.page[data-page="speed"] .card:nth-of-type(2)').scrollIntoView()),
-    marks: [{ sel: 'input[name="latency"][value="fast"]', n: 1, pad: 2 }],
-    clip: '.content',
+    height: 1180,
+    marks: [{ sel: '#usageSummary', n: 1, pad: 3 }, { sel: '#latencyCard label:has(input[value="fast"])', n: 2, pad: 3 }, { sel: '#translateCard label:has(input[value="fast"])', n: 3, pad: 3 }, { sel: '#hedge', n: 4, pad: 5, right: true }],
+    clip: ['#usageCard', '#latencyCard', '#translateCard'],
   });
   {
     const state = clone(BASE);

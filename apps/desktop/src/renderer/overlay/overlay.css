@@ -1,78 +1,74 @@
+/* 자막 창: 다른 프로그램 위에 떠 있는 투명 창. 언어마다 분필 색을 다르게 쓴다 (컨트롤 창의 기록과 같은 색) */
+@font-face {
+  font-family: "Pretendard";
+  src: url("../fonts/PretendardVariable.woff2") format("woff2");
+  font-weight: 45 920;
+  font-display: block;
+}
 :root {
   --size: 30px;
+  --panel: rgba(12, 19, 16, 0.88);
+  --bar: rgba(18, 28, 24, 0.97);
+  --chalk: #f8faf6;
   --tr1: #ffe08a;
   --tr2: #9fe7ff;
   --tr3: #d7c2ff;
-  --student: #ffb547;
-  --font: "Segoe UI Variable Display", "Segoe UI", "Malgun Gothic", "Apple SD Gothic Neo", system-ui, sans-serif;
+  --student: #ffbd85;
+  --font: "Pretendard", "Segoe UI", "Malgun Gothic", "Apple SD Gothic Neo", system-ui, sans-serif;
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; font-family: var(--font); user-select: none; }
-svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+:lang(zh) { font-family: "Pretendard", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", sans-serif; }
+:lang(ja) { font-family: "Pretendard", "Yu Gothic UI", "Meiryo", "Noto Sans JP", sans-serif; }
+svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .frame { position: relative; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; padding: 8px; }
-.frame.moving { outline: 3px dashed #ffd23f; outline-offset: -3px; border-radius: 16px; background: rgba(0, 0, 0, 0.25); -webkit-app-region: drag; cursor: move; }
-.move-hint { align-self: center; background: #ffd23f; color: #111; font-size: 15px; font-weight: 700; padding: 6px 14px; border-radius: 999px; margin-bottom: auto; }
+.frame.moving { outline: 3px dashed var(--tr1); outline-offset: -3px; border-radius: 16px; background: rgba(0, 0, 0, 0.3); -webkit-app-region: drag; cursor: move; }
+.move-hint { align-self: center; margin-bottom: auto; padding: 7px 16px; border-radius: 10px; background: var(--tr1); color: #2a2410; font-size: 15px; font-weight: 650; }
 
 /* 자막 */
 .stack { display: flex; flex-direction: column; justify-content: flex-end; gap: 8px; overflow: hidden; transition: opacity 600ms; }
 .stack.faded { opacity: 0; }
-.cap {
-  background: rgba(14, 16, 22, 0.84);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 18px;
-  padding: 12px 22px 14px;
-  color: #fff;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
-  transition: opacity 300ms;
-}
-.cap.old { opacity: 0.5; }
-.cap .line { display: flex; align-items: baseline; gap: 12px; font-size: var(--size); line-height: 1.38; overflow-wrap: anywhere; }
-.cap .line + .line { margin-top: 2px; }
-.cap .line.ko { font-weight: 700; letter-spacing: -0.01em; }
+.cap { padding: 12px 24px 14px; border-radius: 14px; background: var(--panel); color: var(--chalk); }
+/* 앞 자막: 아직 읽는 학생이 있으므로 읽을 수 있게 두고 조금만 물린다 */
+.cap.old { background: rgba(12, 19, 16, 0.72); }
+.cap.old > * { opacity: 0.8; }
+.cap .line { display: flex; align-items: baseline; gap: 0.55em; font-size: var(--size); line-height: 1.4; overflow-wrap: anywhere; }
+.cap .line.ko { font-weight: 700; letter-spacing: -0.015em; word-break: keep-all; }
 .cap .line.tr { font-weight: 500; }
 .cap .line.tr.c0 { color: var(--tr1); }
 .cap .line.tr.c1 { color: var(--tr2); }
 .cap .line.tr.c2 { color: var(--tr3); }
-.cap .tag {
-  flex: none; align-self: center;
-  font-size: max(11px, calc(var(--size) * 0.38)); font-weight: 600; letter-spacing: 0;
-  color: rgba(255, 255, 255, 0.85); background: rgba(255, 255, 255, 0.1); border: 1px solid rgba(255, 255, 255, 0.18);
-  border-radius: 999px; padding: 1px 9px; text-shadow: none;
-}
-.cap.partial .line:last-child::after { content: ""; display: inline-block; width: 0.45em; height: 0.45em; margin-left: 0.3em; border-radius: 50%; background: currentColor; opacity: 0.6; animation: blink 0.9s infinite; align-self: center; }
-@keyframes blink { 50% { opacity: 0.1; } }
-.cap.student { border-left: 6px solid var(--student); }
-.cap.student .who { font-size: max(12px, calc(var(--size) * 0.45)); font-weight: 700; color: #ffd08a; margin-bottom: 2px; }
-.cap.student .line.orig { font-size: calc(var(--size) * 0.66); color: rgba(255, 255, 255, 0.72); font-weight: 400; }
+.cap .tag { flex: none; font-size: max(12px, calc(var(--size) * 0.42)); font-weight: 500; opacity: 0.75; }
+.cap.partial .line:last-child::after { content: ""; align-self: center; width: 0.4em; height: 0.4em; border-radius: 50%; background: currentColor; animation: blink 0.9s infinite; }
+@keyframes blink { 50% { opacity: 0.15; } }
+.cap.student .who { font-size: max(13px, calc(var(--size) * 0.48)); font-weight: 650; color: var(--student); }
+.cap.student .line.orig { font-size: calc(var(--size) * 0.68); color: rgba(248, 250, 246, 0.75); font-weight: 400; }
 
 /* 도구 막대: 마우스를 올렸을 때만 */
 .toolbar {
   position: absolute; top: 8px; right: 8px; z-index: 2;
-  display: flex; align-items: center; gap: 2px; padding: 4px;
-  background: rgba(24, 27, 36, 0.92); border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 999px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
-  opacity: 0; transform: translateY(-4px); transition: opacity 160ms, transform 160ms; pointer-events: none;
+  display: flex; align-items: center; gap: 2px; padding: 5px;
+  border: 1px solid rgba(248, 250, 246, 0.2); border-radius: 12px; background: var(--bar);
+  opacity: 0; transition: opacity 160ms; pointer-events: none;
 }
-.frame.hover .toolbar, .frame.dragging .toolbar { opacity: 1; transform: none; pointer-events: auto; }
-.tool-btn { display: inline-flex; align-items: center; gap: 6px; height: 34px; min-width: 34px; padding: 0 10px; border: none; border-radius: 999px; background: none; color: #f2f4f8; font: 600 13px var(--font); cursor: pointer; }
-.tool-btn:hover { background: rgba(255, 255, 255, 0.12); }
-.tool-btn.drag { cursor: grab; background: #6366f1; color: #fff; }
-.tool-btn.drag:hover { background: #7376ff; }
+.frame.hover .toolbar, .frame.dragging .toolbar { opacity: 1; pointer-events: auto; }
+.tool-btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 36px; min-width: 36px; padding: 0 11px; border: 0; border-radius: 8px; background: none; color: var(--chalk); font: 600 14px var(--font); cursor: pointer; }
+.tool-btn:hover { background: rgba(248, 250, 246, 0.14); }
+.tool-btn.drag { margin: 0 4px; background: var(--tr1); color: #2a2410; cursor: grab; }
+.tool-btn.drag svg { stroke-width: 3.4; }
+.tool-btn.drag:hover { background: #fff0ba; }
 .frame.dragging .tool-btn.drag { cursor: grabbing; }
-.tool-btn.listen { color: #ffb4b4; }
+.tool-btn.listen svg { width: 15px; height: 15px; fill: currentColor; stroke: none; }
 .tool-btn.listen .ic-play { display: none; }
-.frame:not(.listening) .tool-btn.listen { color: #7ef0b5; }
+.frame:not(.listening) .tool-btn.listen { color: #8fe3b0; }
 .frame:not(.listening) .tool-btn.listen .ic-pause { display: none; }
 .frame:not(.listening) .tool-btn.listen .ic-play { display: block; }
-.tool-btn.listen svg { fill: currentColor; stroke: none; width: 14px; height: 14px; }
-.sep { width: 1px; height: 18px; background: rgba(255, 255, 255, 0.18); margin: 0 3px; }
 .grip {
-  position: absolute; right: 6px; bottom: 6px; z-index: 2;
-  width: 30px; height: 30px; display: grid; place-items: center; border-radius: 9px;
-  color: #fff; background: rgba(99, 102, 241, 0.9); cursor: nwse-resize;
+  position: absolute; right: 8px; bottom: 8px; z-index: 2;
+  display: grid; place-items: center; width: 32px; height: 32px; border-radius: 8px;
+  background: var(--tr1); color: #2a2410; cursor: nwse-resize;
   opacity: 0; transition: opacity 160ms; pointer-events: none;
 }
 .frame.hover .grip, .frame.dragging .grip { opacity: 1; pointer-events: auto; }
-.frame.hover, .frame.dragging { outline: 2px solid rgba(99, 102, 241, 0.7); outline-offset: -2px; border-radius: 18px; }
+.frame.hover, .frame.dragging { outline: 2px solid rgba(255, 224, 138, 0.75); outline-offset: -2px; border-radius: 16px; }
 .hidden { display: none; }

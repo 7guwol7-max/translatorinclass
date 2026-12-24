@@ -81,7 +81,7 @@ describe('StudentLinkServer', () => {
     server.broadcast({ ...caption, id: 'p1', seq: 3, transcript: '오늘은', final: false });
     server.broadcast({ ...caption, id: 'p1', seq: 3, transcript: '오늘은 광합성', final: true });
     server.broadcast({ ...caption, id: 'p0', seq: 2, transcript: '앞 문장', final: true });
-    const text = await readEvents(server.localUrl() + 'events', (t) => (t.match(/event: caption/g) ?? []).length >= 2);
+    const text = await readEvents(server.localUrl() + 'events', (t) => t.includes("오늘은 광합성"));
     expect(text).not.toContain('"transcript":"오늘은"');
     expect(text.indexOf('앞 문장')).toBeLessThan(text.indexOf('오늘은 광합성')); // seq 순서
   });

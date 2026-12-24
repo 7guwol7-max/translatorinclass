@@ -347,6 +347,67 @@ describe('LiveEngine', () => {
     expect(t.fallbacks[0].slot?.id).toMatch(/^live-/);
   });
 
+  it('교사가 학생 언어로 말하면(영어 수업) 답하지 않는 그 언어 세션은 기다리지 않고 받은 번역으로 확정한다', async () => {
+    const t = engineSetup({ studentLanguages: ['vi', 'en'] });
+    t.engine.start(['teacher']);
+    await vi.advanceTimersByTimeAsync(0);
+    const say = async (id: number, lang: string, text: string, vietnamese: string, english = '') => {
+      t.speak('teacher', id, 2);
+      t.conn('vi').h.onInput(text, lang, false);
+      t.engine.segment('teacher', id, second(2));
+      t.engine.end('teacher', id);
+      await vi.advanceTimersByTimeAsync(300);
+      t.conn('vi').h.onOutput(vietnamese, false);
+      t.conn('vi').h.onTurnEnd();
+      if (english) {
+        await vi.advanceTimersByTimeAsync(1_000); // 이 세션은 조금 늦다
+        t.conn('en').h.onOutput(english, false);
+        t.conn('en').h.onTurnEnd();
+      }
+      await vi.advanceTimersByTimeAsync(6_000);
+    };
+    for (let id = 1; id <= 4; id++) await say(id, 'en', `Please open your book to page ${id}.`, `Hãy mở sách trang ${id}.`);
+    expect(t.fallbacks).toHaveLength(0);
+    expect(t.finals().map((c) => c.translations.vi)).toEqual([1, 2, 3, 4].map((id) => `Hãy mở sách trang ${id}.`));
+    expect(t.engine.status().state).toBe('on');
+    // 한국어 말에 언어 표시가 잘못 붙어 와도 영어 번역을 빠뜨리지 않는다
+    await say(5, 'en', '오늘은 영어로 인사해 볼게요.', 'Hôm nay chúng ta chào bằng tiếng Anh.', 'Today we will greet in English.');
+    expect(t.finals().at(-1)!.translations).toEqual({ vi: 'Hôm nay chúng ta chào bằng tiếng Anh.', en: 'Today we will greet in English.' });
+  });
+
+  it('한국어와 학생 언어를 섞어 말하면, 늦게 온 그 언어 번역을 다음 말이 아니라 그 말에 붙인다', async () => {
+    for (const tag of ['en', '']) {
+      const t = engineSetup({ studentLanguages: ['vi', 'en'] });
+      t.engine.start(['teacher']);
+      await vi.advanceTimersByTimeAsync(0);
+      const say = (id: number, text: string) => {
+        t.speak('teacher', id, 2);
+        t.conn('vi').h.onInput(text, tag, false);
+        t.engine.segment('teacher', id, second(2));
+        t.engine.end('teacher', id);
+      };
+      say(1, '따라 해 보세요. How are you doing today?');
+      await vi.advanceTimersByTimeAsync(300);
+      t.conn('vi').h.onOutput('Hãy lặp lại: How are you doing today?', false);
+      t.conn('vi').h.onTurnEnd();
+      await vi.advanceTimersByTimeAsync(200);
+      t.speak('teacher', 2, 0.3); // 다음 말을 시작했다
+      await vi.advanceTimersByTimeAsync(300);
+      t.conn('en').h.onOutput('Repeat after me: how are you doing today?', false);
+      t.conn('en').h.onTurnEnd();
+      say(2, '오늘은 날씨 표현을 배울 거예요.');
+      await vi.advanceTimersByTimeAsync(300);
+      t.conn('vi').h.onOutput('Hôm nay chúng ta học về thời tiết.', false);
+      t.conn('vi').h.onTurnEnd();
+      t.conn('en').h.onOutput('Today we will learn weather expressions.', false);
+      t.conn('en').h.onTurnEnd();
+      await vi.advanceTimersByTimeAsync(6_000);
+      const last = new Map(t.captions.map((c) => [c.seq, c]));
+      expect([...last.values()].map((c) => c.translations.en)).toEqual(['Repeat after me: how are you doing today?', 'Today we will learn weather expressions.']);
+      expect(t.fallbacks).toHaveLength(0);
+    }
+  });
+
   it('받아쓰기만 오고 번역이 하나도 없으면 기존 방식이 같은 자리를 다시 쓴다', async () => {
     const t = engineSetup();
     t.engine.start(['teacher']);
@@ -359,6 +420,109 @@ describe('LiveEngine', () => {
     expect(t.finals()).toHaveLength(0);
     expect(t.fallbacks).toHaveLength(1);
     expect(t.fallbacks[0].slot?.id).toBe(t.captions[0].id);
+  });
+
+  it('일부 언어 번역만 오면 늦은 언어를 더 기다리고, 끝내 안 오면 기존 방식이 같은 자리에 모두 다시 받는다', async () => {
+    const run = async (late: boolean) => {
+      const t = engineSetup();
+      t.engine.start(['teacher']);
+      await vi.advanceTimersByTimeAsync(0);
+      t.speak('teacher', 1, 1);
+      t.engine.segment('teacher', 1, second(1));
+      t.conn('vi').h.onInput('자 여러분', 'ko', false);
+      t.conn('vi').h.onOutput('Nào các em', false);
+      t.engine.end('teacher', 1);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(t.finals()).toHaveLength(0);
+      if (late) t.conn('zh').h.onOutput('好，同学们', false);
+      await vi.advanceTimersByTimeAsync(3_000);
+      return t;
+    };
+    const ok = await run(true);
+    expect(ok.fallbacks).toHaveLength(0);
+    expect(ok.finals()[0].translations).toEqual({ vi: 'Nào các em', zh: '好，同学们' });
+    const missing = await run(false);
+    expect(missing.fallbacks).toHaveLength(1);
+    expect(missing.fallbacks[0].slot?.id).toBe(missing.captions[0].id);
+  });
+
+  it('말하는 도중 연결이 끊기면 온 반쪽 글자로 확정하지 않고 녹음 전체를 같은 자리에 다시 받는다', async () => {
+    const t = engineSetup({ studentLanguages: ['vi'] });
+    t.engine.start(['teacher']);
+    await vi.advanceTimersByTimeAsync(0);
+    t.speak('teacher', 1, 2);
+    t.conn('vi').h.onInput('오늘은', 'ko', false);
+    t.conn('vi').h.onOutput('Hôm nay', false);
+    await vi.advanceTimersByTimeAsync(150);
+    const shown = t.captions.at(-1)!;
+    t.conn('vi').h.onClose(new ProviderError('server', '끊김'));
+    t.engine.segment('teacher', 1, second(3));
+    t.engine.end('teacher', 1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.finals()).toHaveLength(0);
+    expect(t.fallbacks).toHaveLength(1);
+    expect(t.fallbacks[0]).toMatchObject({ samples: 48000, slot: { id: shown.id } });
+  });
+
+  it('한 마이크를 같이 쓸 때: 교사가 30문장 넘게 말한 뒤에 학생이 말해도 한국어로 옮긴다', async () => {
+    const t = engineSetup({ studentLanguages: ['vi'] });
+    t.engine.start(['auto']);
+    await vi.advanceTimersByTimeAsync(0);
+    for (let id = 1; id <= 35; id++) {
+      t.speak('auto', id, 1);
+      t.conn('vi').h.onInput(`선생님 말 ${id}`, 'ko', false);
+      t.conn('vi').h.onOutput(`câu ${id}`, false);
+      t.engine.segment('auto', id, second(1));
+      t.engine.end('auto', id);
+      t.conn('vi').h.onTurnEnd();
+      await vi.advanceTimersByTimeAsync(4_000);
+    }
+    expect(t.fallbacks).toHaveLength(0);
+    t.speak('auto', 36, 1);
+    t.conn('ko').h.onInput('Em không hiểu', 'vi', false);
+    t.conn('ko').h.onOutput('이해가 안 돼요', false);
+    t.engine.segment('auto', 36, second(1));
+    t.engine.end('auto', 36);
+    t.conn('ko').h.onTurnEnd();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(t.fallbacks).toHaveLength(0);
+    expect(t.finals().at(-1)).toMatchObject({ speaker: 'student', translations: { ko: '이해가 안 돼요' } });
+  });
+
+  it('연결이 늦어 기존 방식으로 넘긴 말의 소리는 나중에 보내지 않는다 (답이 다음 말에 붙지 않게)', async () => {
+    let open: (() => void) | undefined;
+    const made: FakeConn[] = [];
+    const t = engineSetup({ studentLanguages: ['vi'] }, (_m, target, h) => new Promise((resolve) => {
+      open = () => {
+        const c = new FakeConn(target, h);
+        made.push(c);
+        resolve(c);
+      };
+    }));
+    t.engine.start(['teacher']);
+    t.speak('teacher', 1, 1);
+    t.engine.segment('teacher', 1, second(1));
+    t.engine.end('teacher', 1);
+    await vi.advanceTimersByTimeAsync(4_500);
+    expect(t.fallbacks).toHaveLength(1);
+    open!();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(made[0].samples).toBe(0);
+    expect(made[0].ends).toBe(0);
+  });
+
+  it('말하는 도중에 Live 를 끄면 반쪽 자막을 거둔다 (기존 방식이 전체를 새로 낸다)', async () => {
+    const t = engineSetup({ studentLanguages: ['vi'] });
+    t.engine.start(['teacher']);
+    await vi.advanceTimersByTimeAsync(0);
+    t.speak('teacher', 1, 1);
+    t.conn('vi').h.onInput('오늘은', 'ko', false);
+    t.conn('vi').h.onOutput('Hôm nay', false);
+    await vi.advanceTimersByTimeAsync(150);
+    t.engine.stop(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(t.captions.at(-1)).toMatchObject({ removed: true });
+    expect(t.finals().filter((c) => !c.removed)).toHaveLength(0);
   });
 
   it('화면이 버린 말(잡음·떠드는 소리): 띄운 자막을 지우고, 기존 방식으로도 넘기지 않는다', async () => {

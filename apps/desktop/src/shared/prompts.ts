@@ -217,6 +217,14 @@ export function speakerFor(channel: Channel, lang: string): Speaker {
   return lang === 'ko' ? 'teacher' : 'student';
 }
 
+const hangulShare = (letters: string[]) => letters.filter((ch) => /\p{Script=Hangul}/u.test(ch)).length / letters.length;
+
+/** 글자 대부분이 한글인지 */
+export function mostlyHangul(text: string): boolean {
+  const letters = [...text].filter((ch) => /\p{L}/u.test(ch));
+  return letters.length > 0 && hangulShare(letters) > 0.6;
+}
+
 /**
  * 자동 채널에서 모델이 언어를 잘못 붙였는지 글자로 확인한다.
  * 한국어라고 했는데 한글이 거의 없으면 학생 말, 외국어라고 했는데 거의 한글이면 교사 말로 본다.
@@ -225,7 +233,7 @@ export function speakerFor(channel: Channel, lang: string): Speaker {
 export function scriptMismatch(lang: string, transcript: string, minLetters = 4): 'teacher' | 'student' | null {
   const letters = [...transcript].filter((ch) => /\p{L}/u.test(ch));
   if (letters.length < minLetters) return null;
-  const hangul = letters.filter((ch) => /\p{Script=Hangul}/u.test(ch)).length / letters.length;
+  const hangul = hangulShare(letters);
   if (lang === 'ko' && hangul < 0.2) return 'student';
   if (lang && lang !== 'ko' && hangul > 0.6) return 'teacher';
   return null;
@@ -254,7 +262,7 @@ export function buildClaudeUserPrompt(input: {
   context: string[];
 }): string {
   const lines = [
-    `Source language: ${describeForModel([input.sourceLang])}`,
+    `Source language: ${input.sourceLang ? describeForModel([input.sourceLang]) : `unknown (one of the students' languages, not Korean)`}`,
     `Target languages: ${describeForModel(input.targets)}`,
   ];
   const glossary = parseGlossary(input.glossary);

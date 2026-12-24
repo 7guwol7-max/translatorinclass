@@ -3,3 +3,5 @@
 *.bin binary
 *.pdf binary
 *.png binary
+*.ico binary
+*.woff2 binary

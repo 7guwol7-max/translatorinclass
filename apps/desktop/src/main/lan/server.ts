@@ -18,16 +18,19 @@ const STATIC_FILES: Record<string, string> = {
   '': 'index.html',
   'student.js': 'student.js',
   'student.css': 'student.css',
+  // 앱 화면과 같은 글꼴 파일을 쓴다 (dist/renderer/fonts)
+  'pretendard.woff2': '../renderer/fonts/PretendardVariable.woff2',
 };
 
 const CONTENT_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
+  '.woff2': 'font/woff2',
 };
 
 const SECURITY_HEADERS = {
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
   'Cache-Control': 'no-store',
@@ -162,7 +165,7 @@ export class StudentLinkServer {
     if (!file) return this.text(res, 404, 'Not Found');
     try {
       const body = await fs.readFile(path.join(this.staticDir, file));
-      res.writeHead(200, { 'Content-Type': CONTENT_TYPES[path.extname(file)] ?? 'application/octet-stream', ...SECURITY_HEADERS });
+      res.writeHead(200, { 'Content-Type': CONTENT_TYPES[path.extname(file)] ?? 'application/octet-stream', ...SECURITY_HEADERS, ...(rest.endsWith('.woff2') ? { 'Cache-Control': 'private, max-age=86400' } : {}) });
       res.end(req.method === 'HEAD' ? undefined : body);
     } catch {
       this.text(res, 500, '학생 화면 파일을 찾을 수 없습니다');
@@ -179,7 +182,7 @@ export class StudentLinkServer {
     });
     res.write('retry: 3000\n\n');
     res.write(sse('config', this.config()));
-    for (const caption of this.history) res.write(sse('caption', caption));
+    res.write(sse('history', this.history));
     this.clients.add(res);
     this.onClientsChanged(this.clients.size);
     req.on('close', () => {

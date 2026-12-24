@@ -32,6 +32,8 @@ for (const [from, to] of [
   ['src/renderer/control/control.css', 'dist/renderer/control/control.css'],
   ['src/renderer/overlay/index.html', 'dist/renderer/overlay/index.html'],
   ['src/renderer/overlay/overlay.css', 'dist/renderer/overlay/overlay.css'],
+  // 앱 글꼴 Pretendard (SIL OFL 1.1). 학생 화면도 같은 파일을 쓴다 (lan/server.ts)
+  ['src/renderer/fonts', 'dist/renderer/fonts'],
   ['src/student/index.html', 'dist/student/index.html'],
   ['src/student/student.css', 'dist/student/student.css'],
   // 말소리 판별 모델 (Silero VAD 가중치, MIT) — 컨트롤 화면이 fetch 로 불러온다

@@ -51,7 +51,7 @@ export function speechUnits(text: string): number {
   return units;
 }
 
-/** 뜻 없는 군말 (말 전체가 이것뿐이면 자막으로 내지 않는다). 네·예·응 같은 대답은 넣지 않는다 */
+/** 뜻 없는 군말 (말 전체가 이것뿐이면 자막으로 내지 않는다). 네·예·응·ừ·うん·mhm 같은 대답은 넣지 않는다 */
 const FILLER = new RegExp(
   '^(?:' +
     [
@@ -59,13 +59,13 @@ const FILLER = new RegExp(
       '음+', '으+음*', '어+', '아+', '에+', '엄+', '흠+', '허+', '헉', '오+', '우+', '와+', '자+', '흐+음*', '휴+', '하+', '헤+', '호+', '히+', '그+',
       'ㅋ+', 'ㅎ+',
       // 영어
-      'u+m+', 'u+h+m*', 'h+m+', 'm+h*m+', 'a+h+', 'o+h+', 'e+r+m*', 'e+h+',
+      'u+m+', 'u+h+m*', 'h+m+', 'm+', 'a+h+', 'o+h+', 'e+r+m*', 'e+h+',
       // 러시아어
       'э+м*', 'м+', 'а+', 'ну+', 'х+м+', 'о+', 'ой', 'ах',
       // 베트남어
-      'ờ+', 'ừ+m*', 'à+', 'ơ+', 'ư+m+',
+      'ờ+', 'ừ+m+', 'à+', 'ơ+', 'ư+m+',
       // 일본어
-      'え+ー*と?', 'えっと', 'あの+ー*', 'う+ー*ん', 'ん+', 'あ+ー*', 'お+ー*',
+      'え+ー*と?', 'えっと', 'あの+ー*', 'うー+ん', 'ん+', 'あ+ー*', 'お+ー*',
       // 중국어
       '嗯+', '啊+', '呃+', '哦+', '额+', '噢+', '唔+', '那个',
     ].join('|') +
@@ -146,7 +146,12 @@ export function isGlitch(text: string): boolean {
   const clean = stripSoundTags(text);
   if (DITTO_MARK.test(clean)) return true;
   const all = letters(clean);
-  return all.length >= GLITCH_MIN_LETTERS && new Set(all).size <= GLITCH_MAX_DISTINCT && !isFillerOnly(clean);
+  const kinds = new Set(all).size;
+  if (all.length < GLITCH_MIN_LETTERS || kinds > GLITCH_MAX_DISTINCT || isFillerOnly(clean)) return false;
+  // 짧은 낱말을 되풀이한 진짜 말은 남긴다: "조용, 조용, 조용, 조용!" "안 돼, 안 돼" "да, да, да, да" "네, 네, 네…"
+  const syllables = all.every((ch) => DENSE.test(ch));
+  const shortWords = clean.split(/[^\p{L}]+/u).every((w) => [...w].length <= 3);
+  return !(kinds === 2 ? syllables || shortWords : syllables && shortWords);
 }
 
 /** 소리 길이(초)에 비해 글이 너무 긴지 */
