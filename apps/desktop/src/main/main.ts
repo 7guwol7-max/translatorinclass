@@ -2,6 +2,7 @@
 import {
   BrowserWindow,
   Menu,
+  Notification,
   app,
   globalShortcut,
   ipcMain,
@@ -36,6 +37,8 @@ import { ProviderError } from './providers/errors';
 import { StudentLinkServer } from './lan/server';
 import { boundsFor, placeWindow, pointerZone, sameBounds, type DpiConversion } from './overlay-layout';
 import { GarbleCheck, WordFilter } from '../shared/garble';
+import { UpdateManager, isNewer } from './update';
+import { createUpdateEngine, fileInstallRecord, installerRunning, isPortable } from './update-engine';
 
 const DIST = __dirname;
 const RENDERER_DIR = path.join(DIST, 'renderer');
@@ -76,6 +79,7 @@ let pool: ModelPool;
 let pipeline: Pipeline;
 let live: LiveEngine;
 let studentLink: StudentLinkServer;
+let updates: UpdateManager;
 let listening = false;
 let moveMode = false;
 let linkError: string | null = null;
@@ -212,6 +216,7 @@ function overlayReport(): string {
   const s = settings.get();
   const lines = [
     `교실 통역 ${app.getVersion()} · ${process.platform === 'win32' ? 'Windows' : process.platform} ${os.release()} · Electron ${process.versions.electron}`,
+    `업데이트 ${updates.status().phase} ${updates.status().version}${updates.lastError ? ` (${updates.lastError})` : ''}`,
     ...displaysText(),
     overlay
       ? `자막 창 ${rect(overlay.getBounds())} 보임=${overlay.isVisible()} 화면=${screen.getDisplayMatching(overlay.getBounds()).id} 크기조절=${overlay.isResizable()} 이동=${overlay.isMovable()} 옮기기모드=${moveMode} 끄는중=${Boolean(pointerTimer)}`
@@ -543,6 +548,8 @@ function sendAll(channel: string, payload: unknown): void {
 function setListening(on: boolean): void {
   listening = on;
   sendAll('session:listening', on);
+  if (on) updates.classStarted();
+  else updates.classEnded();
 }
 
 function status(level: StatusMessage['level'], text: string): void {
@@ -691,6 +698,7 @@ function registerIpc(): void {
       await applyStudentLink();
     }
     if (before.overlayBounds !== null && next.overlayBounds === null && overlay) overlay.setBounds(defaultOverlayBounds());
+    if (before.autoUpdate !== next.autoUpdate) updates.autoChanged();
     if (listening && before.liveMode !== next.liveMode) {
       if (next.liveMode) live.start([teacherChannel()]);
       else live.stop(true);
@@ -802,6 +810,9 @@ function registerIpc(): void {
     return overlayReport();
   });
   handle('app:version', () => app.getVersion());
+  handle('update:get', () => updates.status());
+  handle('update:check', () => updates.check(true));
+  handle('update:install', () => updates.installNow());
   handle('overlay:place', (placement: OverlayPlacement) => {
     if (!placement || typeof placement !== 'object') throw new Error('잘못된 요청입니다');
     const anchor = placement.anchor;
@@ -935,6 +946,20 @@ function createPipeline(): void {
 
 // ── 시작 ───────────────────────────────────────────────────────
 
+/**
+ * 닫으면서 맡긴 새 버전 설치가 아직 돌고 있는데 옛 버전을 다시 켠 경우: 파일을 붙잡으면 설치가 실패하므로
+ * 알림만 띄우고 바로 끝낸다.
+ */
+function updateInstalling(userData: string): boolean {
+  if (process.platform !== 'win32') return false;
+  const record = fileInstallRecord(userData).load();
+  if (!record || !isNewer(record.version, app.getVersion()) || Date.now() - record.at > 10 * 60_000 || !installerRunning()) return false;
+  app.setAppUserModelId('kr.translatorinclass.interpreter'); // 알림에 앱 이름이 나오게 (electron-builder.yml 의 appId)
+  new Notification({ title: '교실 통역', body: '새 버전을 설치하고 있어요. 1분쯤 뒤에 다시 켜 주세요.' }).show();
+  setTimeout(() => app.exit(0), 300);
+  return true;
+}
+
 app.on('second-instance', () => {
   if (control) {
     if (control.isMinimized()) control.restore();
@@ -951,6 +976,7 @@ app.whenReady().then(async () => {
   if (!gotLock) return;
   Menu.setApplicationMenu(null);
   const userData = app.getPath('userData');
+  if (updateInstalling(userData)) return;
   settings = new SettingsStore(userData);
   keys = new KeyStore(userData);
   await keys.status(); // 키를 미리 불러둔다
@@ -973,11 +999,22 @@ app.whenReady().then(async () => {
 
   studentLink = new StudentLinkServer(STUDENT_DIR, () => settings.get().studentLanguages, () => publishLink());
   createPipeline();
+  const engine = createUpdateEngine();
+  updates = new UpdateManager({
+    engine,
+    current: app.getVersion(),
+    portable: engine !== null && isPortable(),
+    auto: () => settings.get().autoUpdate,
+    busy: () => listening,
+    record: fileInstallRecord(userData),
+    onStatus: (s) => control?.webContents.send('update', s),
+  });
   registerIpc();
   createControl();
   createOverlay();
   keepOverlayOnTop();
   watchOverlayPointer();
+  updates.start();
   await applyStudentLink();
 
   // 화면을 꽂거나 빼면: 화면을 따로 고르지 않고 위치 버튼으로 둔 자막 창은 새 화면 배치의 그 자리로(프로젝터가 있으면 프로젝터),
@@ -1023,5 +1060,6 @@ app.on('before-quit', () => {
 });
 app.on('will-quit', () => {
   globalShortcut.unregisterAll();
+  updates?.quitting();
   void studentLink?.stop();
 });

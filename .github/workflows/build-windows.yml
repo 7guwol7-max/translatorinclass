@@ -61,7 +61,25 @@ jobs:
           path: |
             apps/desktop/release/*.exe
             apps/desktop/release/*.zip
+            apps/desktop/release/latest.yml
+            apps/desktop/release/*.blockmap
           if-no-files-found: error
+      # 자동 업데이트가 깨진 버전을 내면 그 뒤로는 고친 버전도 받지 못한다. 내보내기 전에 설치부터 끝까지 해 본다.
+      - name: 업데이트 시험용으로 더 높은 버전 만들기
+        run: npx electron-builder --win nsis --x64 --publish never -c.extraMetadata.version=99.0.0 -c.directories.output=release-next
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - name: 설치하고 업데이트해 보기
+        run: |
+          npm install --no-save --no-audit --no-fund playwright-core@1
+          node scripts/update-e2e.mjs release release-next e2e-shots
+        timeout-minutes: 12
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: update-test-screens
+          path: apps/desktop/e2e-shots
+          if-no-files-found: ignore
 
   # 기본 브랜치에 새 버전(apps/desktop/package.json 의 version)이 올라오면
   # 누구나 받을 수 있는 Release(v<버전>)를 만들고 설치 파일을 붙인다. 이미 있는 버전이면 건너뛴다.

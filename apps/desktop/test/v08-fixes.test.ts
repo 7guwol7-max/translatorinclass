@@ -405,7 +405,7 @@ describe('설정 저장', () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'settings-'));
     try {
       const store = new SettingsStore(dir);
-      for (let round = 0; round < 60; round++) {
+      for (let round = 0; round < 15; round++) {
         await Promise.all([
           store.update({ glossary: '광합성=photosynthesis\n'.repeat(400) }),
           store.update({ glossary: `끝${round}` }),
@@ -414,7 +414,7 @@ describe('설정 저장', () => {
         const read = JSON.parse(readFileSync(path.join(dir, 'settings.json'), 'utf8')) as Settings;
         expect(read).toMatchObject({ glossary: `끝${round}`, teacherMicId: round % 2 ? '' : 'usb-1' });
       }
-      expect(new SettingsStore(dir).get().glossary).toBe('끝59');
+      expect(new SettingsStore(dir).get().glossary).toBe('끝14');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

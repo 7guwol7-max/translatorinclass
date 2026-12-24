@@ -119,6 +119,11 @@ body[data-page="live"] .session-btn { display: none; } /* 수업 화면에는 �
 .meter i b { display: block; height: 100%; width: 0; border-radius: 3px; background: var(--muted); opacity: 0.6; transition: width 60ms linear; }
 .meter i b.speaking { background: var(--meter); opacity: 1; }
 .meter i s { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--ink-2); }
+.update-card { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; padding: 10px 12px; border-radius: var(--r-s); background: var(--green-soft); }
+.update-card.hidden { display: none; }
+.update-card div { display: flex; flex-direction: column; min-width: 0; font-size: 12.5px; line-height: 1.45; color: var(--ink-2); white-space: nowrap; }
+.update-card b { color: var(--ink); font-size: 13.5px; }
+.update-card .btn { flex: none; }
 .quota { display: flex; flex-direction: column; gap: 7px; padding: 8px; margin: 0 -8px -6px; border: 0; border-radius: var(--r-s); background: none; text-align: left; }
 .quota:hover { background: var(--sunken); }
 .quota-text { display: flex; flex-direction: column; font-size: 12.5px; line-height: 1.45; color: var(--muted); }
@@ -207,6 +212,7 @@ input:disabled, select:disabled { background-color: var(--sunken); color: var(--
 .switch:checked::after { transform: translateX(18px); }
 .switch-row { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding-top: 14px; cursor: pointer; }
 .switch-row > span { display: flex; flex-direction: column; }
+.switch-row.first { padding-top: 0; }
 .option-cards + .switch-row, .option-cards + .row { margin-top: 16px; border-top: 1px solid var(--line); }
 .option-cards + .row { padding-bottom: 0; }
 
@@ -473,6 +479,15 @@ details.advanced[open] > .btn { margin-top: 6px; }
 .keys-table td { padding: 11px 0; border-bottom: 1px solid var(--line); }
 .keys-table td:first-child { width: 170px; white-space: nowrap; }
 .version { color: var(--muted); font-size: 13px; }
+
+/* ── 업데이트 ── */
+.update-now { display: flex; align-items: center; justify-content: space-between; gap: 14px 24px; flex-wrap: wrap; }
+.update-now > :first-child { flex: 1 1 260px; }
+.update-now h3 { font-size: 17px; }
+.update-now .hint { margin-top: 4px; }
+.progress { height: 6px; margin-top: 16px; border-radius: 3px; background: var(--line); overflow: hidden; }
+.progress i { display: block; height: 100%; width: 0; border-radius: 3px; background: var(--green); transition: width 300ms; }
+.update-version { display: flex; align-items: center; gap: 12px; margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13.5px; }
 
 /* 안내 그림: 실제 화면을 줄여 그린 것 */
 .figure { position: relative; display: flex; flex-direction: column; justify-content: center; gap: 12px; min-height: 188px; padding: 24px 28px; border-radius: var(--r-m); background: var(--board); color: var(--chalk); font-size: 15px; line-height: 1.5; }
