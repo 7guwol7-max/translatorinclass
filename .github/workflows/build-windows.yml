@@ -66,6 +66,7 @@ jobs:
           if-no-files-found: error
       # 자동 업데이트가 깨진 버전을 내면 그 뒤로는 고친 버전도 받지 못한다. 내보내기 전에 설치부터 끝까지 해 본다.
       - name: 업데이트 시험용으로 더 높은 버전 만들기
+        shell: bash # PowerShell 은 -c.이름=값 을 점에서 잘라 넘긴다
         run: npx electron-builder --win nsis --x64 --publish never -c.extraMetadata.version=99.0.0 -c.directories.output=release-next
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
