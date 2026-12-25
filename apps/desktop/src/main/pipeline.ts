@@ -517,9 +517,10 @@ export class Pipeline {
         });
       }
       if (open && shownJoined && !keepJoined && !open.dead) {
+        open.taken = false; // 앞 구간의 답이 아직 오는 중이면 앞 구간이 이 자리를 마저 쓴다
         this.deps.onCaption({
           id: open.id, seq: open.seq, ts: open.ts, speaker: 'teacher', lang: 'ko', transcript: open.transcript,
-          translations: open.translations, latencyMs: open.latencyMs, final: true,
+          translations: open.translations, latencyMs: open.latencyMs, final: !this.running.has(open.lastSeq),
         });
       }
     };
@@ -705,11 +706,9 @@ export class Pipeline {
     const remember = (transcript: string, tr: Record<string, string>) =>
       this.remember(id, transcript, contextLine(transcript, tr, s.overlayLanguages.length ? s.overlayLanguages : s.studentLanguages));
     if (handed) {
-      // 다음 구간이 이 문장을 이어받았다: 다 온 글로 고쳐 주고, 이미 문장 전체를 쓰기 시작했으면 손대지 않는다
-      if (!handed.taken) {
-        Object.assign(handed, { transcript: fullTranscript, translations, latencyMs });
-        remember(fullTranscript, translations);
-      }
+      // 다음 구간이 이 문장을 이어받았다: 다 온 글로 고쳐 준다 (이미 문장 전체를 쓰기 시작했으면 화면과 맥락은 다음 구간이 맡는다)
+      Object.assign(handed, { transcript: fullTranscript, translations, latencyMs });
+      if (!handed.taken) remember(fullTranscript, translations);
       return;
     }
     remember(fullTranscript, translations);

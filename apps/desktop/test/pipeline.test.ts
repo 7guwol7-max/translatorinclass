@@ -197,6 +197,23 @@ describe('Pipeline', () => {
       expect(r.screen.every((c) => c.final)).toBe(true);
     });
 
+    it('이어받아 쓰기 시작한 뒷부분이 버려지거나 실패해도, 앞 자막은 다 받은 글로 남는다', async () => {
+      const early = ko('아직 확인하지', 'Vẫn', false);
+      const whole = ko('아직 확인하지', 'Vẫn chưa kiểm', false);
+      for (const doneAt of [600, 2_500]) { // 앞 답이 뒷부분보다 먼저 끝나든, 나중에 끝나든
+        const noise = await run([{ partialAt: 200, partial: early, doneAt, result: whole }, { partialAt: 300, partial: ko('않았', 'Vẫn chưa kiểm tra'), doneAt: 900, result: ko('시청해 주셔서 감사합니다.', 'Cảm ơn đã xem.') }]);
+        expect(noise.screen).toMatchObject([{ final: true, transcript: '아직 확인하지', translations: { vi: 'Vẫn chưa kiểm' } }]);
+        const failed = await run([
+          { partialAt: 200, partial: early, doneAt, result: whole },
+          { partialAt: 300, partial: ko('않았', 'Vẫn chưa kiểm tra'), doneAt: 900, result: whole, error: new ProviderError('rate_limit', '429') },
+          { doneAt: 300, result: ko('않았어요.', 'Vẫn chưa kiểm tra xong.') },
+        ]);
+        expect(failed.screen.map((c) => c.transcript).join(' ')).toBe('아직 확인하지 않았어요.');
+        expect(failed.screen.every((c) => c.final)).toBe(true);
+        expect(failed.screen[0].translations.vi).toContain('Vẫn chưa kiểm');
+      }
+    });
+
     it('뒷부분이 잡음이었으면 앞 자막을 그대로 둔다', async () => {
       const r = await run([{ partialAt: 200, doneAt: 1_200, result: ko('아직 확인하지', 'Vẫn chưa', false) }, { doneAt: 500, result: ko('', '') }]);
       expect(r.screen).toMatchObject([{ final: true, transcript: '아직 확인하지', translations: { vi: 'Vẫn chưa' } }]);
