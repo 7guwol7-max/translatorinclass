@@ -88,6 +88,138 @@ describe('Pipeline', () => {
     expect(captions.filter((c) => c.final).map((c) => c.seq).sort()).toEqual([0, 1, 2, 3]);
   });
 
+  describe('Live 가 문장을 끝까지 받지 못해 다시 받는 자막', () => {
+    const shown = { speaker: 'teacher' as const, lang: 'ko', transcript: '내용을 아직 확인하지', translations: { vi: 'Cô vẫn chưa' } };
+    const slot = () => ({ id: 'live-a', seq: 0, ts: 1, endedAt: Date.now(), shown: { ...shown } });
+    const whole: SegmentResult = { lang: 'ko', transcript: '내용을 아직 확인하지 않았어요.', translations: { vi: 'Cô vẫn chưa kiểm tra.' } };
+
+    it('새 답이 화면의 글만큼 길어질 때까지 그대로 두고, 다 오면 문장 전체로 바꾼다', async () => {
+      const { pipeline, captions } = setup({ studentLanguages: ['vi'] }, async (_m, _w, _p, onPartial) => {
+        onPartial?.({ lang: 'ko', transcript: '내용을', translations: {} });
+        await new Promise((r) => setTimeout(r, 200));
+        onPartial?.({ lang: 'ko', transcript: '내용을 아직 확인하지 않았', translations: {} });
+        await new Promise((r) => setTimeout(r, 200));
+        return whole;
+      });
+      pipeline.enqueue('teacher', second(2), slot());
+      await vi.runAllTimersAsync();
+      expect(captions.every((c) => c.id === 'live-a' && c.transcript.length >= shown.transcript.length && !c.removed)).toBe(true);
+      expect(captions[0]).toMatchObject({ final: false, translations: { vi: 'Cô vẫn chưa' } }); // 번역도 비우지 않는다
+      expect(captions.at(-1)).toMatchObject({ final: true, ...whole });
+    });
+
+    it('받지 못하거나 더 짧게 오면 Live 가 받은 데까지로 확정한다', async () => {
+      const answers: PipelineDeps['transcribe'][] = [
+        async () => { throw new ProviderError('bad_request', '못 받음'); },
+        async () => ({ lang: 'ko', transcript: '내용', translations: { vi: 'Nội dung' } }),
+        async () => ({ lang: 'ko', transcript: '', translations: {} }),
+      ];
+      for (const answer of answers) {
+        const { pipeline, captions } = setup({ studentLanguages: ['vi'] }, answer);
+        pipeline.enqueue('teacher', second(2), slot());
+        await vi.runAllTimersAsync();
+        expect(captions.at(-1)).toMatchObject({ id: 'live-a', final: true, ...shown });
+        expect(captions.some((c) => c.removed)).toBe(false);
+      }
+    });
+
+    it('기다리던 앞 문장에 이어 붙이지 않고 그 자리에 쓴다', async () => {
+      let n = 0;
+      const { pipeline, captions } = setup({ studentLanguages: ['vi'] }, async () => (n++ === 0
+        ? { lang: 'ko', transcript: '교과서를', translations: { vi: 'Sách' }, complete: false }
+        : { ...whole, complete: true }));
+      pipeline.enqueue('teacher', second(1));
+      await vi.advanceTimersByTimeAsync(100);
+      pipeline.enqueue('teacher', second(2), { ...slot(), seq: pipeline.nextSeq() });
+      await vi.runAllTimersAsync();
+      expect(captions.filter((c) => c.id === 'live-a').at(-1)).toMatchObject({ final: true, ...whole });
+      expect(captions.filter((c) => c.id !== 'live-a').at(-1)).toMatchObject({ transcript: '교과서를' });
+    });
+  });
+
+  describe('앞 구간의 답이 오기 전에 문장 뒷부분을 보냈을 때', () => {
+    interface Step { partialAt?: number; doneAt: number; result: SegmentResult; error?: ProviderError; partial?: SegmentResult }
+    const ko = (transcript: string, viText: string, complete = true): SegmentResult => ({ lang: 'ko', transcript, translations: { vi: viText }, complete });
+    /** 구간 1 을 보내고 0.4초 뒤 구간 2 를 보낸다 */
+    async function run(steps: Step[], settings: Partial<Settings> = {}) {
+      const prompts: string[] = [];
+      const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+      const t = setup({ studentLanguages: ['vi'], ...settings }, async (_m, _w, prompt, onPartial) => {
+        const step = steps[prompts.push(prompt) - 1] ?? steps.at(-1)!;
+        if (step.partialAt !== undefined) {
+          await wait(step.partialAt);
+          onPartial?.(step.partial ?? step.result);
+        }
+        await wait(step.doneAt - (step.partialAt ?? 0));
+        if (step.error) throw step.error;
+        return step.result;
+      });
+      t.pipeline.enqueue('teacher', second(1));
+      await vi.advanceTimersByTimeAsync(400);
+      t.pipeline.enqueue('teacher', second(1));
+      await vi.runAllTimersAsync();
+      const screen = new Map<string, Caption>();
+      for (const c of t.captions) if (c.removed) screen.delete(c.id); else screen.set(c.id, c);
+      return { ...t, prompts, screen: [...screen.values()].sort((a, b) => a.seq - b.seq) };
+    }
+
+    it('앞 구간의 받아쓰기가 문장 가운데서 멈춘 것이 보이면 바로 이어받아 문장 전체를 번역한다', async () => {
+      const first = ko('아직 확인하지', 'Vẫn chưa', false);
+      for (const doneAt of [600, 3_000]) { // 앞 답이 먼저 끝나든, 뒷부분보다 늦게 끝나든
+        const r = await run([{ partialAt: 200, doneAt, result: first }, { doneAt: 800, result: ko('않았어요.', 'Cô vẫn chưa kiểm tra.') }]);
+        expect(r.prompts[1]).toContain('«아직 확인하지»');
+        expect(r.screen).toMatchObject([{ final: true, seq: 0, transcript: '아직 확인하지 않았어요.', translations: { vi: 'Cô vẫn chưa kiểm tra.' } }]);
+        expect(r.calls.length + r.prompts.length).toBe(2);
+      }
+    });
+
+    it('뒷부분을 이미 보낸 뒤에 알았으면 두 자막을 한 줄로 합친다 (요청을 더 보내지 않는다)', async () => {
+      const first = ko('아직 확인하지', 'Vẫn chưa', false);
+      for (const [a, b] of [[900, 1_500], [2_500, 800]]) { // 뒷부분을 받는 중에, 또는 다 받은 뒤에
+        const r = await run([{ doneAt: a, result: first }, { partialAt: 300, doneAt: b, result: ko('않았어요.', 'kiểm tra.') }]);
+        expect(r.prompts).toHaveLength(2);
+        expect(r.screen).toMatchObject([{ final: true, seq: 0, transcript: '아직 확인하지 않았어요.', translations: { vi: 'Vẫn chưa kiểm tra.' } }]);
+      }
+    });
+
+    it('앞 문장이 끝났으면 합치지 않는다', async () => {
+      const r = await run([{ partialAt: 200, doneAt: 1_500, result: ko('책을 펴세요.', 'Mở sách ra.') }, { doneAt: 500, result: ko('시작할게요.', 'Bắt đầu nhé.') }]);
+      expect(r.screen.map((c) => c.transcript)).toEqual(['책을 펴세요.', '시작할게요.']);
+    });
+
+    it('이어받은 뒤 앞 구간의 답이 실패하면 앞 구간은 다시 받고, 뒷부분은 자기 자막으로 낸다', async () => {
+      const r = await run([
+        { partialAt: 200, doneAt: 600, result: ko('아직 확인하지', 'Vẫn chưa', false), error: new ProviderError('rate_limit', '429') },
+        { doneAt: 900, result: ko('않았어요.', 'kiểm tra.') },
+        { doneAt: 300, result: ko('아직 확인하지', 'Vẫn chưa', false) },
+      ]);
+      expect(r.screen.map((c) => c.transcript).join(' ')).toBe('아직 확인하지 않았어요.');
+      expect(r.screen.every((c) => c.final)).toBe(true);
+    });
+
+    it('이어받아 쓰기 시작한 뒷부분이 버려지거나 실패해도, 앞 자막은 다 받은 글로 남는다', async () => {
+      const early = ko('아직 확인하지', 'Vẫn', false);
+      const whole = ko('아직 확인하지', 'Vẫn chưa kiểm', false);
+      for (const doneAt of [600, 2_500]) { // 앞 답이 뒷부분보다 먼저 끝나든, 나중에 끝나든
+        const noise = await run([{ partialAt: 200, partial: early, doneAt, result: whole }, { partialAt: 300, partial: ko('않았', 'Vẫn chưa kiểm tra'), doneAt: 900, result: ko('시청해 주셔서 감사합니다.', 'Cảm ơn đã xem.') }]);
+        expect(noise.screen).toMatchObject([{ final: true, transcript: '아직 확인하지', translations: { vi: 'Vẫn chưa kiểm' } }]);
+        const failed = await run([
+          { partialAt: 200, partial: early, doneAt, result: whole },
+          { partialAt: 300, partial: ko('않았', 'Vẫn chưa kiểm tra'), doneAt: 900, result: whole, error: new ProviderError('rate_limit', '429') },
+          { doneAt: 300, result: ko('않았어요.', 'Vẫn chưa kiểm tra xong.') },
+        ]);
+        expect(failed.screen.map((c) => c.transcript).join(' ')).toBe('아직 확인하지 않았어요.');
+        expect(failed.screen.every((c) => c.final)).toBe(true);
+        expect(failed.screen[0].translations.vi).toContain('Vẫn chưa kiểm');
+      }
+    });
+
+    it('뒷부분이 잡음이었으면 앞 자막을 그대로 둔다', async () => {
+      const r = await run([{ partialAt: 200, doneAt: 1_200, result: ko('아직 확인하지', 'Vẫn chưa', false) }, { doneAt: 500, result: ko('', '') }]);
+      expect(r.screen).toMatchObject([{ final: true, transcript: '아직 확인하지', translations: { vi: 'Vẫn chưa' } }]);
+    });
+  });
+
   it('요청 2개를 동시에 보내 앞 요청이 끝나길 기다리지 않는다', async () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => { release = r; });

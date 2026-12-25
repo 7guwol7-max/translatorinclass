@@ -140,22 +140,19 @@ describe('인터넷이 잠깐 끊김', () => {
 });
 
 describe('끊긴 문장 이어 붙이기', () => {
-  it('늦게 끝난 앞 구간이 새 구간의 자리를 빼앗지 않는다: 다음 말은 바로 앞말에 붙는다', async () => {
+  it('앞 구간의 답이 늦게 와도 뒷부분과 한 자막으로 합치고, 다음 말은 바로 앞말에 붙는다', async () => {
     const t = setup(['a'], async (n) => {
       if (n === 1) return later(3_500, ko('오늘은 식물이', 'Hôm nay cây', false));
       if (n === 2) return later(500, ko('햇빛으로 양분을', 'Bằng ánh nắng, dưỡng chất', false));
-      return later(500, ko('햇빛으로 양분을 만드는 과정을 배워요.', 'Bằng ánh nắng, học cách tạo dưỡng chất.'));
+      return later(500, ko('만드는 과정을 배워요.', 'Hôm nay học cách cây tạo dưỡng chất bằng ánh nắng.'));
     }, { hedgeRequests: false });
     t.pipeline.enqueue('teacher', second(1));
     t.pipeline.enqueue('teacher', second(1));
     await vi.advanceTimersByTimeAsync(4_000);
     t.pipeline.enqueue('teacher', second(1));
     await vi.advanceTimersByTimeAsync(2_000);
-    expect(t.calls[2].prompt).toContain('햇빛으로 양분을');
-    const shown = t.screen();
-    expect(shown).toHaveLength(2);
-    expect(shown[0].transcript).toBe('오늘은 식물이');
-    expect(shown[1].transcript).toContain('만드는 과정을');
+    expect(t.calls[2].prompt).toContain('«오늘은 식물이 햇빛으로 양분을»');
+    expect(t.screen()).toMatchObject([{ final: true, transcript: '오늘은 식물이 햇빛으로 양분을 만드는 과정을 배워요.', translations: { vi: 'Hôm nay học cách cây tạo dưỡng chất bằng ánh nắng.' } }]);
   });
 
   it('모델이 새 말만 번역했으면(이어진 말이 아님) 앞 자막의 번역을 지우지 않고 새 자막으로 낸다', async () => {

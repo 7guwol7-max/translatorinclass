@@ -204,6 +204,14 @@ function olog(message: string): void {
   if (overlayLog.length > 300) overlayLog.shift();
 }
 
+/** 문제 보고용: Live 모드가 자막을 어떻게 나누고 이었는지 (말한 내용은 넣지 않는다) */
+const liveLog: string[] = [];
+
+function llog(message: string): void {
+  liveLog.push(`${new Date().toTimeString().slice(0, 8)} ${message}`);
+  if (liveLog.length > 300) liveLog.shift();
+}
+
 const rect = (b: Electron.Rectangle | null | undefined) => (b ? `${b.x},${b.y} ${b.width}×${b.height}` : '-');
 
 function displaysText(): string[] {
@@ -224,6 +232,8 @@ function overlayReport(): string {
     `설정 화면=${s.overlayDisplayId ?? '자동'} 자리=${s.overlayAnchor ?? '직접'} 너비=${s.overlayWidthPct}% 높이=${s.overlayHeight} 저장=${rect(s.overlayBounds)}`,
     '--- 최근 기록 ---',
     ...overlayLog.slice(-120),
+    `--- Live 모드 ${s.liveMode ? '켬' : '끔'} ${s.liveModel} 상태=${live.status().state} ---`,
+    ...liveLog.slice(-120),
   ];
   return lines.join('\n');
 }
@@ -941,6 +951,8 @@ function createPipeline(): void {
       pipeline.noteLatency(ms);
       control?.webContents.send('quota', pipeline.quotaStatus());
     },
+    canAsk: () => !pool.allExhausted(),
+    log: llog,
   });
 }
 

@@ -27,7 +27,7 @@ export interface LiveHandlers {
 export interface LiveConnection {
   /** 16kHz mono */
   sendAudio(pcm: Float32Array): void;
-  /** 말 한 덩이가 끝남 → 서버가 남은 번역을 바로 마무리한다 */
+  /** 한동안 소리를 보내지 않는다고 알림. 마지막 낱말을 받으려면 이것만으로는 모자라서, 부르기 전에 조용한 소리를 이어 보내야 한다 */
   endAudio(): void;
   close(): void;
 }

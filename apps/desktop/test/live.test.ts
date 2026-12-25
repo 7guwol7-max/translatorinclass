@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer, type WebSocket as ServerSocket } from 'ws';
 import type { AddressInfo } from 'node:net';
-import { guessLanguage, joinTranscript, liveTargets, liveTranslateModels, pickLiveModel } from '../src/shared/live';
+import { appendText, freshText, guessLanguage, liveTargets, liveTranslateModels, looksFinished, pickLiveModel, sentenceEnds } from '../src/shared/live';
 import {
   ServerMessageReader,
   classifyLiveClose,
@@ -18,7 +18,7 @@ import type { CaptionSlot, SegmentMeta } from '../src/main/pipeline';
 import { sanitizeSettings } from '../src/main/settings';
 import { DEFAULT_SETTINGS, type Caption, type Channel, type LiveStatus, type Settings, type StatusMessage } from '../src/shared/types';
 
-const second = (n: number) => new Float32Array(Math.round(16000 * n));
+const second = (n: number) => new Float32Array(Math.round(16000 * n)).fill(0.1);
 
 function noopHandlers(overrides: Partial<LiveHandlers> = {}): LiveHandlers {
   return {
@@ -47,10 +47,32 @@ describe('Live 도움 함수', () => {
     expect(pickLiveModel([], 'gemini-9-live-translate')).toBe('gemini-9-live-translate'); // 목록을 아직 모르면 그대로
   });
 
-  it('받아쓰기 조각을 잇는다 (지금까지 전체를 다시 보내면 바꿔 쓴다)', () => {
-    expect(joinTranscript('', '오늘은')).toBe('오늘은');
-    expect(joinTranscript('오늘은', ' 광합성')).toBe('오늘은 광합성');
-    expect(joinTranscript('오늘은', '오늘은 광합성')).toBe('오늘은 광합성');
+  it('받아쓰기 조각을 잇는다 (지금까지 전체를 다시 보내면 새로 온 부분만 쓴다)', () => {
+    expect(freshText('', '오늘은')).toBe('오늘은');
+    expect(freshText('오늘은', ' 광합성')).toBe(' 광합성');
+    expect(freshText('오늘은', '오늘은 광합성')).toBe(' 광합성');
+    expect(appendText('', ' 오늘은')).toBe('오늘은');
+    expect(appendText('오늘은', ' 광합성')).toBe('오늘은 광합성');
+    expect(appendText('광합', '성을')).toBe('광합성을'); // 낱말 가운데서 나뉜 조각은 그대로 잇는다
+    // 문장이 끝났거나 차례가 바뀐 자리에는 빈칸을 넣는다
+    expect(appendText('해 보자.', '좀 느리게')).toBe('해 보자. 좀 느리게');
+    expect(appendText('자 여러분', '여기를', true)).toBe('자 여러분 여기를');
+    expect(appendText('3.', '5배')).toBe('3.5배');
+    expect(appendText('同学们。', '请看', true)).toBe('同学们。请看');
+  });
+
+  it('문장이 끝난 자리와, 끝까지 온 글인지를 안다', () => {
+    expect(sentenceEnds('해 보자. 좀 느리게 나오는 거 같지? 학생')).toEqual([5, 21]);
+    expect(sentenceEnds('답은 3.5 입니다. 1. 먼저')).toEqual([11]);
+    expect(sentenceEnds('同学们。请看“这里”。')).toEqual([4, 11]);
+    expect(sentenceEnds('Подождите... Да.')).toEqual([12, 16]);
+    expect(looksFinished('학생 보호자 동의한 내용을 아직 확인하지', 'ko')).toBe(false);
+    expect(looksFinished('아직 확인하지 않았어요.', 'ko')).toBe(true);
+    expect(looksFinished('아직 확인하지 않았어요', 'ko')).toBe(true); // 부호가 없어도 끝난 말
+    expect(looksFinished('Кажется, немного', 'ru')).toBe(false);
+    expect(looksFinished('Он сказал: «Да».', 'ru')).toBe(true);
+    expect(looksFinished('เปิดหนังสือ', 'th')).toBe(true); // 문장 부호를 쓰지 않는 언어
+    expect(looksFinished('', 'th')).toBe(false);
   });
 
   it('글자로 언어를 짐작한다', () => {
@@ -221,12 +243,16 @@ describe('connectLive (가짜 Live 서버)', () => {
 // ── 엔진 ─────────────────────────────────────────────────────────
 
 class FakeConn implements LiveConnection {
+  /** 말소리 */
   samples = 0;
+  /** 말이 끝난 뒤 이어 보낸 조용한 소리 */
+  silence = 0;
   ends = 0;
   closed = false;
   constructor(readonly target: string, readonly h: LiveHandlers) {}
   sendAudio(pcm: Float32Array): void {
-    this.samples += pcm.length;
+    if (pcm.every((v) => v === 0)) this.silence += pcm.length;
+    else this.samples += pcm.length;
   }
   endAudio(): void {
     this.ends++;
@@ -297,8 +323,9 @@ describe('LiveEngine', () => {
 
     t.engine.segment('teacher', 1, second(1));
     t.engine.end('teacher', 1);
-    expect(t.conn('vi').ends).toBe(1);
+    expect(t.conn('vi').ends).toBe(0); // 바로 끊지 않고 조용한 소리를 이어 보낸다
     await vi.advanceTimersByTimeAsync(300);
+    expect(t.conn('vi').silence / 16000).toBeCloseTo(0.38, 1);
     t.conn('vi').h.onOutput('chúng ta học quang hợp', false);
     t.conn('vi').h.onTurnEnd();
     t.conn('zh').h.onOutput('学习光合作用', false);
@@ -313,6 +340,12 @@ describe('LiveEngine', () => {
     });
     expect(t.latencies).toEqual([300]); // 말이 끝나고 마지막 번역 글자까지
     expect(t.fallbacks).toHaveLength(0);
+    // 자막이 확정되면 조용한 소리도 멈추고 끝을 알린다
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(t.conn('vi').ends).toBe(1);
+    const sent = t.conn('vi').silence;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(t.conn('vi').silence).toBe(sent);
   });
 
   it('서버가 끝을 알리지 않아도 글자가 멈추면 확정한다', async () => {
@@ -414,9 +447,11 @@ describe('LiveEngine', () => {
     await vi.advanceTimersByTimeAsync(0);
     t.speak('teacher', 1, 1);
     t.engine.segment('teacher', 1, second(1));
-    t.conn('vi').h.onInput('자 여러분', 'ko', false);
+    t.conn('vi').h.onInput('자, 여러분!', 'ko', false);
     t.engine.end('teacher', 1);
-    await vi.advanceTimersByTimeAsync(2_000);
+    await vi.advanceTimersByTimeAsync(2_800);
+    expect(t.fallbacks).toHaveLength(0); // 번역은 받아쓰기보다 2~3초 늦게 오기도 한다
+    await vi.advanceTimersByTimeAsync(400);
     expect(t.finals()).toHaveLength(0);
     expect(t.fallbacks).toHaveLength(1);
     expect(t.fallbacks[0].slot?.id).toBe(t.captions[0].id);
@@ -429,18 +464,18 @@ describe('LiveEngine', () => {
       await vi.advanceTimersByTimeAsync(0);
       t.speak('teacher', 1, 1);
       t.engine.segment('teacher', 1, second(1));
-      t.conn('vi').h.onInput('자 여러분', 'ko', false);
-      t.conn('vi').h.onOutput('Nào các em', false);
+      t.conn('vi').h.onInput('자, 여러분!', 'ko', false);
+      t.conn('vi').h.onOutput('Nào các em!', false);
       t.engine.end('teacher', 1);
       await vi.advanceTimersByTimeAsync(2_000);
       expect(t.finals()).toHaveLength(0);
-      if (late) t.conn('zh').h.onOutput('好，同学们', false);
+      if (late) t.conn('zh').h.onOutput('好，同学们！', false);
       await vi.advanceTimersByTimeAsync(3_000);
       return t;
     };
     const ok = await run(true);
     expect(ok.fallbacks).toHaveLength(0);
-    expect(ok.finals()[0].translations).toEqual({ vi: 'Nào các em', zh: '好，同学们' });
+    expect(ok.finals()[0].translations).toEqual({ vi: 'Nào các em!', zh: '好，同学们！' });
     const missing = await run(false);
     expect(missing.fallbacks).toHaveLength(1);
     expect(missing.fallbacks[0].slot?.id).toBe(missing.captions[0].id);
@@ -470,8 +505,8 @@ describe('LiveEngine', () => {
     await vi.advanceTimersByTimeAsync(0);
     for (let id = 1; id <= 35; id++) {
       t.speak('auto', id, 1);
-      t.conn('vi').h.onInput(`선생님 말 ${id}`, 'ko', false);
-      t.conn('vi').h.onOutput(`câu ${id}`, false);
+      t.conn('vi').h.onInput(`${id}쪽을 보세요.`, 'ko', false);
+      t.conn('vi').h.onOutput(`Xem trang số ${id} nhé.`, false);
       t.engine.segment('auto', id, second(1));
       t.engine.end('auto', id);
       t.conn('vi').h.onTurnEnd();
@@ -479,14 +514,14 @@ describe('LiveEngine', () => {
     }
     expect(t.fallbacks).toHaveLength(0);
     t.speak('auto', 36, 1);
-    t.conn('ko').h.onInput('Em không hiểu', 'vi', false);
-    t.conn('ko').h.onOutput('이해가 안 돼요', false);
+    t.conn('ko').h.onInput('Em không hiểu.', 'vi', false);
+    t.conn('ko').h.onOutput('이해가 안 돼요.', false);
     t.engine.segment('auto', 36, second(1));
     t.engine.end('auto', 36);
     t.conn('ko').h.onTurnEnd();
     await vi.advanceTimersByTimeAsync(5_000);
     expect(t.fallbacks).toHaveLength(0);
-    expect(t.finals().at(-1)).toMatchObject({ speaker: 'student', translations: { ko: '이해가 안 돼요' } });
+    expect(t.finals().at(-1)).toMatchObject({ speaker: 'student', translations: { ko: '이해가 안 돼요.' } });
   });
 
   it('연결이 늦어 기존 방식으로 넘긴 말의 소리는 나중에 보내지 않는다 (답이 다음 말에 붙지 않게)', async () => {
@@ -662,7 +697,7 @@ describe('LiveEngine', () => {
     await vi.advanceTimersByTimeAsync(1_000);
     expect(attempts).toBe(2);
     expect(conns[0].samples).toBe(8000);
-    expect(conns[0].ends).toBe(1);
+    expect(conns[0].silence).toBeGreaterThan(0); // 연결되기 전에 말이 끝났어도 조용한 소리를 이어 보낸다
     expect(t.engine.handles('teacher')).toBe(true);
   });
 
@@ -685,15 +720,15 @@ describe('LiveEngine', () => {
 
     // 학생 (베트남어)
     t.speak('auto', 2, 1);
-    t.conn('vi').h.onInput('Thưa cô, em không hiểu', '', false);
-    t.conn('ko').h.onOutput('선생님, 이해가 안 돼요', false); // 앞 교사 말은 이 세션과 상관없으므로 건너뛴다
+    t.conn('vi').h.onInput('Thưa cô, em không hiểu.', '', false);
+    t.conn('ko').h.onOutput('선생님, 이해가 안 돼요.', false); // 앞 교사 말은 이 세션과 상관없으므로 건너뛴다
     t.conn('zh').h.onOutput('老师，我不明白', false); // 학생 말의 중국어 번역은 쓰지 않는다
     t.engine.end('auto', 2);
     t.conn('ko').h.onTurnEnd();
     t.conn('vi').h.onTurnEnd();
     await vi.advanceTimersByTimeAsync(0);
     expect(t.finals()).toHaveLength(2);
-    expect(t.finals()[1]).toMatchObject({ speaker: 'student', lang: 'vi', transcript: 'Thưa cô, em không hiểu', translations: { ko: '선생님, 이해가 안 돼요' } });
+    expect(t.finals()[1]).toMatchObject({ speaker: 'student', lang: 'vi', transcript: 'Thưa cô, em không hiểu.', translations: { ko: '선생님, 이해가 안 돼요.' } });
     expect(t.finals()[0].translations.ko).toBeUndefined();
   });
 
@@ -703,19 +738,21 @@ describe('LiveEngine', () => {
     await vi.advanceTimersByTimeAsync(0);
     const vi1 = () => t.conn('vi').h;
     t.speak('teacher', 1, 1);
-    vi1().onInput('첫 문장', 'ko', false);
+    vi1().onInput('첫 문장이에요.', 'ko', false);
+    vi1().onOutput('Đây là', false);
     t.engine.end('teacher', 1);
-    t.speak('teacher', 2, 0.5); // 바로 다음 말
-    vi1().onOutput('Câu đầu', false); // 늦게 온 첫 문장 번역
+    await vi.advanceTimersByTimeAsync(3_100);
+    t.speak('teacher', 2, 0.5); // 한참 뒤 다음 말
+    vi1().onOutput(' câu đầu.', false); // 늦게 온 첫 문장 번역의 끝
     vi1().onInput('', '', true);
     vi1().onTurnEnd();
-    vi1().onInput('둘째 문장', 'ko', false);
-    vi1().onOutput('Câu thứ hai', false);
+    vi1().onInput('둘째 문장이에요.', 'ko', false);
+    vi1().onOutput('Đây là câu thứ hai.', false);
     t.engine.end('teacher', 2);
     vi1().onTurnEnd();
     await vi.advanceTimersByTimeAsync(0);
-    expect(t.finals().map((c) => [c.transcript, c.translations.vi])).toEqual([['첫 문장', 'Câu đầu'], ['둘째 문장', 'Câu thứ hai']]);
-    expect(t.finals().map((c) => c.seq)).toEqual([0, 1]);
+    expect([...new Map(t.finals().map((c) => [c.id, c])).values()].map((c) => [c.transcript, c.translations.vi])).toEqual([['첫 문장이에요.', 'Đây là câu đầu.'], ['둘째 문장이에요.', 'Đây là câu thứ hai.']]);
+    expect(t.finals().at(-1)!.seq).toBe(1);
   });
 
   it('서버가 곧 끊는다고 하면 말이 없을 때 세션을 새로 연다', async () => {
@@ -745,7 +782,7 @@ describe('LiveEngine', () => {
     t.speak('teacher', 1, 1);
     t.conn('vi').h.onInput('끝', 'ko', false);
     t.engine.stop(); // 끝나지 않은 말은 여기서 끝낸다
-    expect(t.conn('vi').ends).toBe(1);
+    expect(t.conn('vi').silence).toBeGreaterThan(0);
     t.conn('vi').h.onOutput('Hết', false);
     await vi.advanceTimersByTimeAsync(5_000);
     expect(t.finals()[0]?.translations).toEqual({ vi: 'Hết' });

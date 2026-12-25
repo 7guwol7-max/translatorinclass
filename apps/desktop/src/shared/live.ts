@@ -32,11 +32,54 @@ export function pickLiveModel(names: string[], current: string): string {
   return usable[0];
 }
 
-/** 받아쓰기 조각을 잇는다. 서버가 지금까지의 전체를 다시 보내면 바꿔 쓴다 */
-export function joinTranscript(prev: string, next: string): string {
-  if (!prev) return next;
-  if (next.length > prev.length && next.startsWith(prev)) return next;
-  return prev + next;
+/**
+ * 이번 차례에 지금까지 온 글(seen)을 보고, 새 조각에서 새로 온 부분만 돌려준다.
+ * 서버가 새 글자만 보내지 않고 지금까지의 전체를 다시 보내면 앞부분을 뗀다.
+ */
+export function freshText(seen: string, next: string): string {
+  return seen && next.length > seen.length && next.startsWith(seen) ? next.slice(seen.length) : next;
+}
+
+/** 띄어쓰기 없이 쓰는 글자 (문장 사이에 빈칸을 넣지 않는다) */
+const UNSPACED_START = /^[\u3040-\u30ff\u3400-\u9fff\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff]/u;
+
+/** 자막에 새 글자를 잇는다. 앞 문장이 끝났거나 말이 한 번 끊긴 자리(gap)인데 빈칸 없이 왔으면 빈칸을 넣는다 */
+export function appendText(prev: string, next: string, gap = false): string {
+  if (!prev) return next.trimStart();
+  if (/\s$/.test(prev) || !/^[\p{L}\p{N}"'«“(¿¡]/u.test(next) || UNSPACED_START.test(next)) return prev + next;
+  return gap || (/[.!?…]["'”’»)]*$/.test(prev) && /^[\p{L}"'«“(¿¡]/u.test(next)) ? `${prev} ${next}` : prev + next;
+}
+
+/** 문장 끝 부호 (뒤에 닫는 따옴표·괄호가 올 수 있다). '1.' '3.5' 처럼 숫자 뒤의 점은 문장 끝으로 세지 않는다 */
+const SENTENCE_END = /(?:(?<![\p{N}.])\.|[!?…]|\.{2,})+["'”’»)\]]*(?=\s|$)|[。！？｡।۔။។]+["'”’»」』）)\]]*/gu;
+
+/** 글 안에서 문장이 끝난 자리들 (부호 바로 뒤) */
+export function sentenceEnds(text: string): number[] {
+  return [...text.matchAll(SENTENCE_END)].map((m) => m.index + m[0].length);
+}
+
+/** 문장 부호를 거의 쓰지 않는 언어: 부호가 없어도 덜 온 글로 보지 않는다 */
+const NO_STOPS = new Set(['th', 'lo', 'km', 'my']);
+/** 부호 없이 와도 문장이 끝난 것이 분명한 한국어 끝말. '확인하지'·'보고'처럼 뒤가 더 올 수 있는 말은 넣지 않는다 */
+const KOREAN_ENDING = /(?:요|죠|까|니다|(?:는|었|았|했|겠|였|졌|렸|됐)다|세요|십시오)$|^(?:네|예|응|자|그래|좋아|맞아|아니|아니야)$/u;
+const STOP_AT_END = /[.!?…。！？｡।۔။។]["'”’»」』）)\]]*$/u;
+
+/** 문장 부호로 끝났는지 */
+export function endsWithStop(text: string): boolean {
+  return STOP_AT_END.test(text.trim());
+}
+
+/** 문장이 끝까지 온 글인지 (문장 부호로 끝나거나, 부호가 없어도 끝난 것이 분명한 말) */
+export function looksFinished(text: string, lang: string): boolean {
+  const t = text.trim();
+  if (!t) return false;
+  if (NO_STOPS.has(lang)) return true;
+  return STOP_AT_END.test(t) || (lang === 'ko' && KOREAN_ENDING.test(t));
+}
+
+/** 글자·숫자 수 (빈칸·부호 뺌) */
+export function letterCount(text: string): number {
+  return [...text].filter((ch) => /[\p{L}\p{N}]/u.test(ch)).length;
 }
 
 const VIETNAMESE = /[ăâđêôơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]/i;
