@@ -6,6 +6,12 @@ files:
   - dist/**
   - package.json
 asar: true
+# 자동 업데이트(src/main/update-engine.ts): 설치판이 GitHub Release 의 latest.yml 을 보고 새 버전을 받는다.
+# 올리는 일은 build-windows.yml 이 하고(--publish never), 여기서는 latest.yml 과 앱 안의 app-update.yml 만 만든다.
+publish:
+  provider: github
+  owner: 7guwol7-max
+  repo: translatorinclass
 win:
   icon: build/icon.ico
   target:

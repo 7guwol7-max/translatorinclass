@@ -28,7 +28,7 @@ const SETTINGS = {
   geminiModelMode: 'auto', modelPreference: 'fast', hedgeRequests: true,
   liveMode: false, liveModel: 'gemini-3.5-live-translate-preview',
   liveModels: ['gemini-3.1-flash-live-preview', 'gemini-3.5-live-translate-preview', 'gemini-3.5-transcribe-live', 'gemini-3.8-live'],
-  onboarded: true, guideSeen: true, consentAcknowledged: true,
+  onboarded: true, guideSeen: true, autoUpdate: true, consentAcknowledged: true,
   geminiModel: 'gemini-3.1-flash-lite', geminiModels: [], geminiFallbackModel: '',
   translator: 'gemini', claudeModel: 'claude-opus-5-5',
   studentLanguages: ['vi', 'zh', 'ru'], overlayLanguages: ['vi', 'zh', 'ru'], showKoreanOnOverlay: true,
@@ -64,6 +64,7 @@ const BASE = {
   live: { state: 'off', model: SETTINGS.liveModel, ready: 0, wanted: 0, message: '' },
   link: { enabled: false, urls: [], clients: 0, error: null },
   listening: false,
+  update: { phase: 'latest', version: '', percent: 0 },
   displays: [
     { id: 1, label: '화면 1 (주 모니터), 1920×1080, 배율 150%', primary: true },
     { id: 2, label: '화면 2, 1920×1080', primary: false },
@@ -154,6 +155,10 @@ function installApi(state) {
     aihubSearch: async () => ({ ok: true, message: '', total: 0, items: [] }),
     aihubDetail: async () => ({ ok: false, message: '' }),
     getVersion: async () => state.version,
+    getUpdate: async () => state.update,
+    checkUpdate: async () => undefined,
+    installUpdate: async () => true,
+    onUpdate: on('update'),
     getOverlayReport: async () => '',
     getDisplays: async () => state.displays,
     onDisplays: on('displays'),
@@ -413,6 +418,11 @@ async function main() {
     height: 720,
     marks: [{ sel: '#guideToc', n: 1, pad: 2, right: true }, { sel: '#openTour', n: 2, pad: 3 }, { sel: '#reopenWizard', n: 3, pad: 3 }],
     clip: '#content',
+  });
+  await pageShot('update', 'page-update', { ...clone(BASE), update: { phase: 'ready', version: '0.9.1', percent: 100 } }, {
+    height: 790,
+    marks: [{ sel: '#updateCard', n: 1, pad: 3, right: true, dx: -6 }, { sel: '#updateInstall', n: 2, pad: 4 }, { sel: '#autoUpdate', n: 3, pad: 6 }],
+    clip: '.shell',
   });
   await pageShot('overlay', 'page-overlay', clone(BASE), {
     marks: [{ sel: '#displayList', n: 1 }, { sel: '#anchorGrid', n: 2, pad: 8 }, { sel: ['label:has(#widthPct)', 'label:has(#fontSize)'], n: 3, pad: 6 }, { sel: '#resetOverlay', n: 4 }, { sel: '#overlayReport', n: 5 }],

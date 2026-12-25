@@ -16,12 +16,14 @@ import type {
   Settings,
   StatusMessage,
   StudentLinkStatus,
+  UpdateStatus,
 } from '../../shared/types';
 import { MAX_OVERLAY_LANGUAGES, MAX_STUDENT_LANGUAGES, STUDENT_LANGUAGES, languageInfo, toggleStudentLanguage } from '../../shared/languages';
 import { MicCapture, listMicrophones } from '../audio/capture';
 import { CLAUDE_MODELS } from '../../shared/claude-models';
 import { liveTranslateModels } from '../../shared/live';
 import { GuideTour, markGuideDone, renderGuidePage } from './guide';
+import { releaseNotesUrl, updateView } from './update';
 import '../global';
 
 const api = window.api;
@@ -266,6 +268,29 @@ function render(): void {
   $('meterStudentWrap').classList.toggle('hidden', !settings.studentMicId);
   renderQuick();
   renderGuideDone();
+  renderUpdate();
+}
+
+let update: UpdateStatus = { phase: 'idle', version: '', percent: 0 };
+let version = '';
+
+function renderUpdate(): void {
+  const view = updateView(update, settings.autoUpdate, phase !== 'idle');
+  $<HTMLInputElement>('autoUpdate').checked = settings.autoUpdate;
+  $('updateTitle').textContent = view.title;
+  $('updateNote').textContent = view.note;
+  $('updateNote').classList.toggle('hidden', !view.note);
+  $('updateInstall').classList.toggle('hidden', !view.install);
+  $('updateGet').classList.toggle('hidden', !view.get);
+  $('updateGet').textContent = view.get?.label ?? '';
+  $('updateCheck').classList.toggle('hidden', !view.check);
+  $('updateProgress').classList.toggle('hidden', update.phase !== 'downloading');
+  ($('updateProgress').firstElementChild as HTMLElement).style.width = `${update.percent}%`;
+  $('updateVersion').textContent = `지금 쓰는 버전 ${version}`;
+  $('updateCard').classList.toggle('hidden', view.card === null);
+  $('updateCardTitle').textContent = `새 버전 ${update.version}`;
+  $('updateCardNote').textContent = view.card ?? '';
+  $('updateCardButton').textContent = view.install ? '지금 설치' : '보기';
 }
 
 /** 수업 화면 위쪽 빠른 설정 칸 */
@@ -535,6 +560,7 @@ function renderListening(): void {
   $('board').classList.toggle('no-key', !hasGeminiKey);
   $('meters').classList.toggle('hidden', !listening);
   renderBoard();
+  renderUpdate();
   const learning = listening && voiceLearning !== null;
   $('state').className = `status ${listening ? 'on' : 'off'}`;
   $('stateText').textContent = starting ? '시작하는 중' : learning ? '목소리 익히는 중' : listening ? '듣는 중' : '대기 중';
@@ -1431,6 +1457,18 @@ function bind(): void {
     else void toggle();
   });
   $('reopenWizard').addEventListener('click', () => openWizard(0));
+  const installUpdate = async () => {
+    if (!(await api.installUpdate())) note('warn', '수업을 끝낸 뒤에 설치할 수 있어요.');
+  };
+  $('updateInstall').addEventListener('click', () => void installUpdate());
+  $('updateCheck').addEventListener('click', () => void api.checkUpdate());
+  $('updateGet').addEventListener('click', () => void api.openExternal(updateView(update, settings.autoUpdate, false).get?.url ?? ''));
+  $('updateNews').addEventListener('click', () => void api.openExternal(releaseNotesUrl(update.version || version)));
+  $('updateCardButton').addEventListener('click', () => {
+    if (update.phase === 'ready') void installUpdate();
+    else showPage('update');
+  });
+  $('autoUpdate').addEventListener('change', (e) => void save({ autoUpdate: (e.target as HTMLInputElement).checked }));
   bindWizard();
   bindGuide();
   bindMicTest();
@@ -1544,6 +1582,10 @@ function bind(): void {
 
   api.onCaption(addCaption);
   api.onQuota(renderQuota);
+  api.onUpdate((next) => {
+    update = next;
+    renderUpdate();
+  });
   api.onStatus(addMessage);
   api.onStudentLink(renderLink);
   api.onLiveStatus(renderLive);
@@ -1575,6 +1617,8 @@ async function init(): Promise<void> {
   settings = await api.getSettings();
   displays = await api.getDisplays();
   hero = makeBars('heroLevel');
+  version = await api.getVersion();
+  update = await api.getUpdate();
   await refreshKeys(); // 버튼을 누를 수 있게 되기 전에 키가 있는지부터 안다
   bind();
   render();
@@ -1585,7 +1629,7 @@ async function init(): Promise<void> {
   renderQuota(await api.getQuota());
   renderLink(await api.getStudentLink());
   renderLive(await api.getLiveStatus());
-  $('appVersion').textContent = `버전 ${await api.getVersion()}`;
+  $('appVersion').textContent = `버전 ${version}`;
   requestAnimationFrame(meterUpdate);
   if (!settings.guideSeen) openTour();
   else if (!settings.onboarded) openWizard(0);

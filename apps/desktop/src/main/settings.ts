@@ -23,6 +23,7 @@ export function sanitizeSettings(input: Partial<Settings>, base: Settings = DEFA
   }
   if (typeof input.onboarded === 'boolean') s.onboarded = input.onboarded;
   if (typeof input.guideSeen === 'boolean') s.guideSeen = input.guideSeen;
+  if (typeof input.autoUpdate === 'boolean') s.autoUpdate = input.autoUpdate;
   if (typeof input.consentAcknowledged === 'boolean') s.consentAcknowledged = input.consentAcknowledged;
   const gm = str(input.geminiModel)?.trim();
   if (gm && MODEL_ID.test(gm)) s.geminiModel = gm;

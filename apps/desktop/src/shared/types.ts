@@ -43,6 +43,8 @@ export interface Settings {
   onboarded: boolean;
   /** 처음 실행 때 뜨는 사용 방법 안내를 봤는지 (예전부터 쓰던 사람도 한 번은 본다) */
   guideSeen: boolean;
+  /** 새 버전을 미리 받아 두었다가 프로그램을 닫을 때 설치한다 */
+  autoUpdate: boolean;
   /** 학생·보호자 동의 안내를 확인했는지 */
   consentAcknowledged: boolean;
   geminiModel: string;
@@ -100,6 +102,7 @@ export const DEFAULT_SETTINGS: Settings = {
   liveModels: [],
   onboarded: false,
   guideSeen: false,
+  autoUpdate: true,
   consentAcknowledged: false,
   geminiModel: 'gemini-3.1-flash-lite',
   geminiModels: [],
@@ -128,6 +131,19 @@ export const DEFAULT_SETTINGS: Settings = {
   studentLinkPort: 8787,
   settingsVersion: SETTINGS_VERSION,
 };
+
+export interface UpdateStatus {
+  /**
+   * off 쓸 수 없는 실행, idle 아직 확인 안 함, latest 최신, waiting 수업이 끝나면 받음, ready 설치할 준비 됨,
+   * manual 선생님이 직접 받아야 함
+   */
+  phase: 'off' | 'idle' | 'checking' | 'latest' | 'waiting' | 'downloading' | 'ready' | 'manual' | 'error';
+  /** 새 버전 번호 (없으면 '') */
+  version: string;
+  percent: number;
+  /** manual 인 까닭: 압축판 / 저절로 설치되지 않음 */
+  reason?: 'portable' | 'failed';
+}
 
 export interface Caption {
   id: string;
@@ -336,6 +352,11 @@ export interface RendererApi {
 
   /** 프로그램 버전 (예: 0.6.2) */
   getVersion(): Promise<string>;
+  getUpdate(): Promise<UpdateStatus>;
+  checkUpdate(): Promise<void>;
+  /** 지금 끝내고 새 버전을 설치한다 (준비되지 않았거나 수업 중이면 false) */
+  installUpdate(): Promise<boolean>;
+  onUpdate(cb: (status: UpdateStatus) => void): () => void;
   /** 자막 창 문제 보고용 정보 (화면 배치·자막 창 자리·최근 기록) */
   getOverlayReport(): Promise<string>;
 
